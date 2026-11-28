@@ -2,9 +2,13 @@ import os
 import re
 import time
 import base64
+import random
 import tempfile
 import traceback
 import asyncio
+import socket
+from urllib.request import Request, urlopen
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from flask import Flask
 from threading import Thread
@@ -32,9 +36,146 @@ def run_flask():
 def keep_alive():
     Thread(target=run_flask, daemon=True).start()
 
-# --- 2. CẤU HÌNH COOKIE / PROXY CHỐNG CHẶN IP ---
+# --- 2. PROXY SOURCES, AUTO FETCH & AUTO CHECK ---
+PROXY_SOURCES = [
+    "https://raw.githubusercontent.com/Monosans/proxy-list/main/proxies/http.txt",
+    "https://raw.githubusercontent.com/zaeem20/FREE_PROXY_LIST/master/http.txt",
+    "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/proxy.txt",
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY_List/master/http.txt",
+    "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
+]
+
+HOST_PORT_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})\b")
+
+class ProxyManager:
+    def __init__(self, sources: list[str], ttl_seconds: int = 900, max_working: int = 30):
+        self.sources = sources
+        self.ttl_seconds = ttl_seconds
+        self.max_working = max_working
+        self.working_proxies: list[str] = []
+        self.bad_proxies: set[str] = set()
+        self.last_checked_at: float = 0.0
+        self.last_summary: str = "Chưa kiểm tra proxy."
+        self._lock = asyncio.Lock()
+
+    @staticmethod
+    def _normalize_proxy(raw_line: str) -> str | None:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            return None
+        match = HOST_PORT_RE.search(line)
+        if not match:
+            return None
+        ip, port_str = match.group(1), match.group(2)
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return None
+        octets = [int(x) for x in ip.split(".")]
+        if any(o < 0 or o > 255 for o in octets):
+            return None
+        # Bỏ qua dải IP private/loopback
+        if octets[0] in (0, 10, 127) or (octets[0] == 192 and octets[1] == 168) or (octets[0] == 172 and 16 <= octets[1] <= 31):
+            return None
+        return f"http://{ip}:{port}"
+
+    def _fetch_all_raw_proxies(self) -> tuple[list[str], list[str]]:
+        collected: set[str] = set()
+        source_logs: list[str] = []
+        for url in self.sources:
+            try:
+                req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urlopen(req, timeout=10) as resp:
+                    text = resp.read().decode("utf-8", errors="ignore")
+                before_cnt = len(collected)
+                for line in text.splitlines():
+                    norm = self._normalize_proxy(line)
+                    if norm:
+                        collected.add(norm)
+                added = len(collected) - before_cnt
+                source_logs.append(f"{url.split('/')[3]}: +{added}")
+            except Exception as e:
+                source_logs.append(f"{url.split('/')[3]}: lỗi ({e.__class__.__name__})")
+        return list(collected), source_logs
+
+    @staticmethod
+    def _check_single_proxy(proxy_url: str, timeout: float = 3.5) -> tuple[str | None, float]:
+        """Kiểm tra TCP socket tới proxy và thử gửi request HTTP nhẹ."""
+        try:
+            without_scheme = proxy_url.replace("http://", "", 1)
+            host, port_s = without_scheme.rsplit(":", 1)
+            port = int(port_s)
+            start = time.monotonic()
+
+            with socket.create_connection((host, port), timeout=timeout) as sock:
+                sock.settimeout(timeout)
+                req_bytes = b"HEAD http://www.gstatic.com/generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n"
+                sock.sendall(req_bytes)
+                data = sock.recv(128)
+                if not data or b"HTTP/" not in data:
+                    return None, 999.0
+                latency = time.monotonic() - start
+                return proxy_url, latency
+        except Exception:
+            return None, 999.0
+
+    def _refresh_sync(self, force: bool = False) -> str:
+        now = time.monotonic()
+        if not force and self.working_proxies and (now - self.last_checked_at) < self.ttl_seconds:
+            return self.last_summary
+
+        candidates, src_logs = self._fetch_all_raw_proxies()
+        # Lọc các proxy đã đánh dấu lỗi lần trước (trừ khi hết sạch thì reset)
+        filtered = [p for p in candidates if p not in self.bad_proxies]
+        if not filtered:
+            self.bad_proxies.clear()
+            filtered = candidates
+
+        random.shuffle(filtered)
+        # Giới hạn số lượng test mỗi lượt để không tốn quá nhiều thời gian trên host
+        sample = filtered[:350]
+        alive_with_latency: list[tuple[str, float]] = []
+
+        if sample:
+            with ThreadPoolExecutor(max_workers=35) as pool:
+                futures = [pool.submit(self._check_single_proxy, p, 3.0) for p in sample]
+                for fut in as_completed(futures):
+                    ok_proxy, lat = fut.result()
+                    if ok_proxy:
+                        alive_with_latency.append((ok_proxy, lat))
+
+        alive_with_latency.sort(key=lambda item: item[1])
+        self.working_proxies = [p for p, _ in alive_with_latency[: self.max_working]]
+        self.last_checked_at = time.monotonic()
+        self.last_summary = (
+            f"Tổng ứng viên: {len(candidates)} | Đã test: {len(sample)} | "
+            f"Sống: {len(self.working_proxies)} | Nguồn: {', '.join(src_logs)}"
+        )
+        print(f"[ProxyManager] {self.last_summary}")
+        return self.last_summary
+
+    async def refresh(self, force: bool = False) -> str:
+        async with self._lock:
+            return await asyncio.to_thread(self._refresh_sync, force)
+
+    async def get_proxies(self, limit: int = 6, force_refresh: bool = False) -> list[str]:
+        if force_refresh or not self.working_proxies or (time.monotonic() - self.last_checked_at) >= self.ttl_seconds:
+            await self.refresh(force=force_refresh)
+        async with self._lock:
+            alive = [p for p in self.working_proxies if p not in self.bad_proxies]
+            if not alive:
+                alive = list(self.working_proxies)
+            return alive[:limit]
+
+    async def mark_bad(self, proxy_url: str):
+        async with self._lock:
+            self.bad_proxies.add(proxy_url)
+            if proxy_url in self.working_proxies:
+                self.working_proxies.remove(proxy_url)
+
+proxy_manager = ProxyManager(PROXY_SOURCES)
+
+# --- 3. CẤU HÌNH COOKIE / PROXY CHỐNG CHẶN IP ---
 def setup_cookie_file() -> str | None:
-    """Nạp cookie từ YTDL_COOKIES_FILE hoặc YTDL_COOKIES_B64 ra file tạm."""
     env_path = os.environ.get("YTDL_COOKIES_FILE", "").strip()
     if env_path:
         if os.path.exists(env_path):
@@ -43,7 +184,6 @@ def setup_cookie_file() -> str | None:
 
     b64_raw = os.environ.get("YTDL_COOKIES_B64", "").strip()
     if b64_raw:
-        # Loại bỏ khoảng trắng/xuống dòng vô tình dính khi copy trên điện thoại
         cleaned_b64 = re.sub(r"\s+", "", b64_raw)
         try:
             decoded = base64.b64decode(cleaned_b64, validate=True)
@@ -57,30 +197,35 @@ def setup_cookie_file() -> str | None:
     return None
 
 COOKIE_FILE = setup_cookie_file()
-PROXY_URL = os.environ.get("YTDL_PROXY", "").strip() or None
+MANUAL_PROXY = os.environ.get("YTDL_PROXY", "").strip() or None
 
-def build_ytdl_options(extract_stream: bool = True) -> dict:
+def build_ytdl_options(
+    extract_stream: bool = True,
+    loose_format: bool = False,
+    proxy_url: str | None = None,
+) -> dict:
     opts = {
-        "format": "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "default_search": "ytsearch",
         "source_address": "0.0.0.0",
-        "socket_timeout": 15,
-        "retries": 3,
-        "fragment_retries": 3,
+        "socket_timeout": 12,
+        "retries": 2,
+        "fragment_retries": 2,
         "skip_download": extract_stream,
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "web"],
+                "player_client": ["web", "mweb"],
             }
         },
     }
+    if not loose_format:
+        opts["format"] = "bestaudio/best"
     if COOKIE_FILE:
         opts["cookiefile"] = COOKIE_FILE
-    if PROXY_URL:
-        opts["proxy"] = PROXY_URL
+    if proxy_url:
+        opts["proxy"] = proxy_url
     return opts
 
 FFMPEG_OPTIONS = {
@@ -91,7 +236,7 @@ FFMPEG_OPTIONS = {
     "options": "-vn",
 }
 
-# --- 3. CẤU TRÚC DỮ LIỆU & TRẠNG THÁI ---
+# --- 4. CẤU TRÚC DỮ LIỆU & TRẠNG THÁI ---
 @dataclass
 class Track:
     title: str
@@ -100,6 +245,7 @@ class Track:
     duration: int | None
     requester: str
     stream_url: str | None = None
+    proxy_used: str | None = None
 
 @dataclass
 class GuildPlayerState:
@@ -109,7 +255,7 @@ class GuildPlayerState:
     paused_at: float | None = None
     total_paused: float = 0.0
     channel: discord.abc.Messageable | None = None
-    lock: asyncio.Lock = None  # khởi tạo trong __post_init__
+    lock: asyncio.Lock = None
 
     def __post_init__(self):
         if self.lock is None:
@@ -149,10 +295,12 @@ def format_error_detail(exc: BaseException, max_len: int = 850) -> str:
 
 def classify_ytdl_error(err_text: str) -> str:
     lower = err_text.lower()
+    if any(k in lower for k in ["requested format is not available", "format is not available"]):
+        return "🎞️ **Không có định dạng video/audio phù hợp cho yêu cầu hiện tại.**"
     if any(k in lower for k in ["sign in to confirm", "bot", "429", "too many requests", "blocked", "captcha", "ip"]):
-        return "🚫 **YouTube yêu cầu xác thực bot / chặn IP.** Hãy cập nhật `YTDL_COOKIES_B64` (cookie mới) hoặc cấu hình `YTDL_PROXY`."
-    if any(k in lower for k in ["timed out", "connection", "network", "unreachable", "name or service not known"]):
-        return "🌐 **Lỗi kết nối mạng khi gọi YouTube.** Kiểm tra mạng của host hoặc thử lại."
+        return "🚫 **YouTube yêu cầu xác thực bot / chặn IP.** Đã thử xoay proxy tự động; nếu vẫn lỗi hãy cập nhật `YTDL_COOKIES_B64`."
+    if any(k in lower for k in ["timed out", "connection", "network", "unreachable", "name or service not known", "proxy"]):
+        return "🌐 **Lỗi kết nối mạng hoặc proxy phản hồi chậm/chết.**"
     if any(k in lower for k in ["private video", "unavailable", "age-restricted", "members-only"]):
         return "🔒 **Video riêng tư, giới hạn độ tuổi hoặc bị khóa theo vùng IP.**"
     return "⚠️ **Lỗi trích xuất dữ liệu từ yt-dlp.**"
@@ -165,12 +313,14 @@ async def send_notice(guild_id: int, message: str):
         except Exception:
             pass
 
-# --- 4. SỰ KIỆN BOT & XỬ LÝ LỖI TOÀN CỤC ---
+# --- 5. SỰ KIỆN BOT & XỬ LÝ LỖI TOÀN CỤC ---
 @bot.event
 async def on_ready():
     print(f"🤖 Bot online: {bot.user} (ID: {bot.user.id})")
     print(f"🍪 Cookie: {'Đang bật (' + COOKIE_FILE + ')' if COOKIE_FILE else 'Chưa cấu hình'}")
-    print(f"🌐 Proxy: {PROXY_URL if PROXY_URL else 'Không dùng'}")
+    print(f"🌐 Manual Proxy: {MANUAL_PROXY if MANUAL_PROXY else 'Không dùng (dùng auto-check proxy)'}")
+    # Khởi tạo pool proxy ngầm khi khởi động
+    asyncio.create_task(proxy_manager.refresh(force=True))
     try:
         synced = await bot.tree.sync()
         print(f"✅ Đã đồng bộ {len(synced)} lệnh Slash!")
@@ -179,7 +329,6 @@ async def on_ready():
 
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-    # Tự rời phòng nếu chỉ còn mình bot trong voice channel
     if not member.guild or member.bot:
         return
     vc = member.guild.voice_client
@@ -210,7 +359,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     except Exception:
         pass
 
-# --- 5. TÌM KIẾM, LẤY STREAM & KẾT NỐI VOICE ---
+# --- 6. TÌM KIẾM, XOAY PROXY, LẤY STREAM & KẾT NỐI VOICE ---
 def _extract_stream_url(info: dict) -> str | None:
     if info.get("url"):
         return info["url"]
@@ -223,15 +372,36 @@ def _extract_stream_url(info: dict) -> str | None:
         return any_audio[-1]["url"]
     return None
 
+def _ytdl_extract_sync(target: str, need_stream: bool, proxy_url: str | None) -> dict:
+    try:
+        with yt_dlp.YoutubeDL(build_ytdl_options(extract_stream=need_stream, loose_format=False, proxy_url=proxy_url)) as ytdl:
+            return ytdl.extract_info(target, download=False)
+    except yt_dlp.utils.DownloadError as e:
+        if "requested format is not available" in str(e).lower():
+            with yt_dlp.YoutubeDL(build_ytdl_options(extract_stream=need_stream, loose_format=True, proxy_url=proxy_url)) as ytdl:
+                return ytdl.extract_info(target, download=False)
+        raise
+
 async def resolve_track(query_or_url: str, requester: str, need_stream: bool = False) -> tuple[Track | None, str | None]:
-    """Tìm metadata hoặc lấy trực tiếp stream URL từ YouTube/URL."""
-    def _run():
-        cleaned = query_or_url.strip()
-        is_url = cleaned.startswith(("http://", "https://"))
-        target = cleaned if is_url else f"ytsearch:{cleaned}"
-        opts = build_ytdl_options(extract_stream=need_stream)
-        with yt_dlp.YoutubeDL(opts) as ytdl:
-            info = ytdl.extract_info(target, download=False)
+    cleaned = query_or_url.strip()
+    is_url = cleaned.startswith(("http://", "https://"))
+    target = cleaned if is_url else f"ytsearch:{cleaned}"
+
+    # Danh sách lần thử: nếu có MANUAL_PROXY thì dùng trước; nếu không thì thử trực tiếp rồi fallback sang proxy tự check
+    attempts: list[tuple[str, str | None]] = []
+    if MANUAL_PROXY:
+        attempts.append((f"Manual Proxy ({MANUAL_PROXY})", MANUAL_PROXY))
+    else:
+        attempts.append(("Kết nối trực tiếp", None))
+        checked_proxies = await proxy_manager.get_proxies(limit=5)
+        for p in checked_proxies:
+            attempts.append((f"Auto Proxy ({p})", p))
+
+    errors_log: list[str] = []
+
+    for label, p_url in attempts:
+        def _run(current_proxy=p_url):
+            info = _ytdl_extract_sync(target, need_stream=need_stream, proxy_url=current_proxy)
             if not info:
                 return None, "yt-dlp trả về dữ liệu rỗng (`None`)."
             if "entries" in info:
@@ -251,18 +421,29 @@ async def resolve_track(query_or_url: str, requester: str, need_stream: bool = F
                 duration=entry.get("duration"),
                 requester=requester,
                 stream_url=stream_url,
+                proxy_used=current_proxy,
             ), None
 
-    try:
-        return await asyncio.to_thread(_run)
-    except yt_dlp.utils.DownloadError as e:
-        raw = format_error_detail(e)
-        hint = classify_ytdl_error(raw)
-        return None, f"{hint}\n**Chi tiết:** `{raw}`"
-    except Exception as e:
-        raw = format_error_detail(e)
-        print(f"[resolve_track error] {traceback.format_exc()}")
-        return None, f"❌ **Lỗi không mong muốn khi xử lý nguồn nhạc:** `{raw}`"
+        try:
+            track, inner_err = await asyncio.to_thread(_run)
+            if track and (not need_stream or track.stream_url):
+                return track, None
+            errors_log.append(f"• **{label}:** {inner_err or 'Không lấy được stream URL.'}")
+        except yt_dlp.utils.DownloadError as e:
+            raw = format_error_detail(e, max_len=350)
+            errors_log.append(f"• **{label}:** `{raw}`")
+            if p_url and p_url != MANUAL_PROXY:
+                await proxy_manager.mark_bad(p_url)
+        except Exception as e:
+            raw = format_error_detail(e, max_len=350)
+            print(f"[resolve_track error via {label}] {traceback.format_exc()}")
+            errors_log.append(f"• **{label}:** `{raw}`")
+            if p_url and p_url != MANUAL_PROXY:
+                await proxy_manager.mark_bad(p_url)
+
+    combined = "\n".join(errors_log[-5:])
+    hint = classify_ytdl_error(combined)
+    return None, f"{hint}\n**Chi tiết các lần thử:**\n{combined}"
 
 async def ensure_voice(interaction: discord.Interaction, voice_channel: discord.VoiceChannel) -> tuple[discord.VoiceClient | None, str | None]:
     guild = interaction.guild
@@ -317,7 +498,7 @@ def _after_play(error: BaseException | None, guild_id: int, voice_client: discor
         bot.loop,
     )
     try:
-        fut.result(timeout=20)
+        fut.result(timeout=25)
     except Exception as e:
         print(f"[play_next_in_queue future error guild={guild_id}] {traceback.format_exc()}")
 
@@ -334,7 +515,6 @@ async def play_next_in_queue(guild_id: int, voice_client: discord.VoiceClient) -
 
         while state.queue:
             track = state.queue.pop(0)
-            # Luôn lấy stream mới ngay lúc phát để tránh hết hạn URL
             resolved, err = await resolve_track(track.query, track.requester, need_stream=True)
             if err or not resolved or not resolved.stream_url:
                 reason = err or "Không lấy được stream URL."
@@ -348,9 +528,13 @@ async def play_next_in_queue(guild_id: int, voice_client: discord.VoiceClient) -
             track.webpage_url = resolved.webpage_url or track.webpage_url
             track.duration = resolved.duration if resolved.duration is not None else track.duration
             track.stream_url = resolved.stream_url
+            track.proxy_used = resolved.proxy_used
 
             try:
-                source = discord.FFmpegPCMAudio(track.stream_url, **FFMPEG_OPTIONS)
+                ffmpeg_opts = dict(FFMPEG_OPTIONS)
+                if track.proxy_used:
+                    ffmpeg_opts["before_options"] = f'-http_proxy {track.proxy_used} ' + ffmpeg_opts["before_options"]
+                source = discord.FFmpegPCMAudio(track.stream_url, **ffmpeg_opts)
                 state.current = track
                 state.started_at = time.monotonic()
                 state.paused_at = None
@@ -368,7 +552,6 @@ async def play_next_in_queue(guild_id: int, voice_client: discord.VoiceClient) -
                     f"⚠️ **Không thể khởi tạo FFmpeg cho `{track.title}`**, chuyển bài tiếp theo...\n**Chi tiết:** `{detail}`",
                 )
 
-        # Hàng chờ trống
         state.current = None
         state.started_at = None
         state.paused_at = None
@@ -379,7 +562,7 @@ async def play_next_in_queue(guild_id: int, voice_client: discord.VoiceClient) -
             print(f"[disconnect error guild={guild_id}] {e}")
         return None
 
-# --- 6. SLASH COMMANDS ---
+# --- 7. SLASH COMMANDS ---
 @bot.tree.command(name="play", description="Tìm và phát nhạc từ YouTube / URL")
 @app_commands.describe(query="Tên bài hát hoặc link YouTube")
 async def play(interaction: discord.Interaction, query: str):
@@ -417,13 +600,24 @@ async def play(interaction: discord.Interaction, query: str):
         started = await play_next_in_queue(interaction.guild_id, voice_client)
         if started and voice_client.is_playing():
             dur_text = format_duration(started.duration)
+            via_text = f" | Proxy: `{started.proxy_used}`" if started.proxy_used else ""
             await interaction.followup.send(
-                f"🎶 Đang phát: **{started.title}** (`{dur_text}`) — yêu cầu bởi *{started.requester}*"
+                f"🎶 Đang phát: **{started.title}** (`{dur_text}`) — yêu cầu bởi *{started.requester}*{via_text}"
             )
         else:
             await interaction.followup.send(
                 f"⚠️ Đã nhận **{track.title}** nhưng chưa bắt đầu phát được. Hãy kiểm tra thông báo lỗi ở trên hoặc xem log server."
             )
+
+@bot.tree.command(name="proxycheck", description="Tải lại và kiểm tra danh sách proxy từ 5 nguồn")
+async def proxycheck_cmd(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    summary = await proxy_manager.refresh(force=True)
+    sample_list = ", ".join(f"`{p}`" for p in proxy_manager.working_proxies[:8]) or "*Không có proxy sống*"
+    await interaction.followup.send(
+        f"🔄 **Kết quả kiểm tra proxy:**\n{summary}\n**Top proxy sống:** {sample_list}",
+        ephemeral=True,
+    )
 
 @bot.tree.command(name="skip", description="Bỏ qua bài hát hiện tại")
 async def skip(interaction: discord.Interaction):
@@ -467,9 +661,10 @@ async def nowplaying_cmd(interaction: discord.Interaction):
     status = "⏸️ Tạm dừng" if vc.is_paused() else "▶️ Đang phát"
     elapsed = format_duration(state.elapsed_seconds())
     total = format_duration(state.current.duration)
+    proxy_info = f"\n🌐 Proxy: `{state.current.proxy_used}`" if state.current.proxy_used else ""
     await interaction.response.send_message(
         f"{status}: **{state.current.title}**\n"
-        f"⏱️ Thời gian: `{elapsed} / {total}` | 👤 Yêu cầu: *{state.current.requester}*"
+        f"⏱️ Thời gian: `{elapsed} / {total}` | 👤 Yêu cầu: *{state.current.requester}*{proxy_info}"
     )
 
 @bot.tree.command(name="queue", description="Xem danh sách bài hát trong hàng chờ")
@@ -542,4 +737,3 @@ if __name__ == "__main__":
         raise RuntimeError("❌ Thiếu biến môi trường DISCORD_TOKEN! Hãy thiết lập trên host/Render.")
     keep_alive()
     bot.run(token)
- 
