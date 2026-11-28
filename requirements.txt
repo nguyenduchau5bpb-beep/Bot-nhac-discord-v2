@@ -1,7 +1,6 @@
-git+https://github.com/Rapptz/discord.py
+git+https://github.com/Rapptz/discord.py@master
 yt-dlp
 Flask
 PyNaCl
 davey
-ffmpeg-python
 static-ffmpeg
