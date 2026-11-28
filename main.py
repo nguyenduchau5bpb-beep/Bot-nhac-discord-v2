@@ -36,19 +36,25 @@ def run_flask():
 def keep_alive():
     Thread(target=run_flask, daemon=True).start()
 
-# --- 2. PROXY SOURCES, AUTO FETCH & AUTO CHECK ---
+# --- 2. PROXY SOURCES, AUTO FETCH & AUTO CHECK (HTTPS CONNECT) ---
 PROXY_SOURCES = [
     "https://raw.githubusercontent.com/Monosans/proxy-list/main/proxies/http.txt",
     "https://raw.githubusercontent.com/zaeem20/FREE_PROXY_LIST/master/http.txt",
     "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/proxy.txt",
-    "https://raw.githubusercontent.com/TheSpeedX/PROXY_List/master/http.txt",
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
     "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
 ]
 
 HOST_PORT_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})\b")
 
+def clamp_discord_text(text: str, limit: int = 1800) -> str:
+    """Đảm bảo mọi tin nhắn Discord luôn nhỏ hơn giới hạn 2000 ký tự."""
+    if len(text) <= limit:
+        return text
+    return text[: limit - 26].rstrip() + "\n... (đã rút gọn cho Discord)"
+
 class ProxyManager:
-    def __init__(self, sources: list[str], ttl_seconds: int = 900, max_working: int = 30):
+    def __init__(self, sources: list[str], ttl_seconds: int = 900, max_working: int = 25):
         self.sources = sources
         self.ttl_seconds = ttl_seconds
         self.max_working = max_working
@@ -73,7 +79,6 @@ class ProxyManager:
         octets = [int(x) for x in ip.split(".")]
         if any(o < 0 or o > 255 for o in octets):
             return None
-        # Bỏ qua dải IP private/loopback
         if octets[0] in (0, 10, 127) or (octets[0] == 192 and octets[1] == 168) or (octets[0] == 172 and 16 <= octets[1] <= 31):
             return None
         return f"http://{ip}:{port}"
@@ -84,7 +89,7 @@ class ProxyManager:
         for url in self.sources:
             try:
                 req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urlopen(req, timeout=10) as resp:
+                with urlopen(req, timeout=8) as resp:
                     text = resp.read().decode("utf-8", errors="ignore")
                 before_cnt = len(collected)
                 for line in text.splitlines():
@@ -98,8 +103,8 @@ class ProxyManager:
         return list(collected), source_logs
 
     @staticmethod
-    def _check_single_proxy(proxy_url: str, timeout: float = 3.5) -> tuple[str | None, float]:
-        """Kiểm tra TCP socket tới proxy và thử gửi request HTTP nhẹ."""
+    def _check_single_proxy(proxy_url: str, timeout: float = 3.0) -> tuple[str | None, float]:
+        """Kiểm tra proxy có hỗ trợ CONNECT tới YouTube HTTPS (port 443) hay không."""
         try:
             without_scheme = proxy_url.replace("http://", "", 1)
             host, port_s = without_scheme.rsplit(":", 1)
@@ -108,10 +113,11 @@ class ProxyManager:
 
             with socket.create_connection((host, port), timeout=timeout) as sock:
                 sock.settimeout(timeout)
-                req_bytes = b"HEAD http://www.gstatic.com/generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n"
-                sock.sendall(req_bytes)
-                data = sock.recv(128)
-                if not data or b"HTTP/" not in data:
+                connect_req = b"CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n\r\n"
+                sock.sendall(connect_req)
+                resp = sock.recv(256).decode("utf-8", errors="ignore")
+                first_line = resp.splitlines()[0] if resp else ""
+                if " 200 " not in first_line and not first_line.endswith("200"):
                     return None, 999.0
                 latency = time.monotonic() - start
                 return proxy_url, latency
@@ -124,20 +130,18 @@ class ProxyManager:
             return self.last_summary
 
         candidates, src_logs = self._fetch_all_raw_proxies()
-        # Lọc các proxy đã đánh dấu lỗi lần trước (trừ khi hết sạch thì reset)
         filtered = [p for p in candidates if p not in self.bad_proxies]
         if not filtered:
             self.bad_proxies.clear()
             filtered = candidates
 
         random.shuffle(filtered)
-        # Giới hạn số lượng test mỗi lượt để không tốn quá nhiều thời gian trên host
-        sample = filtered[:350]
+        sample = filtered[:250]
         alive_with_latency: list[tuple[str, float]] = []
 
         if sample:
             with ThreadPoolExecutor(max_workers=35) as pool:
-                futures = [pool.submit(self._check_single_proxy, p, 3.0) for p in sample]
+                futures = [pool.submit(self._check_single_proxy, p, 2.8) for p in sample]
                 for fut in as_completed(futures):
                     ok_proxy, lat = fut.result()
                     if ok_proxy:
@@ -147,7 +151,7 @@ class ProxyManager:
         self.working_proxies = [p for p, _ in alive_with_latency[: self.max_working]]
         self.last_checked_at = time.monotonic()
         self.last_summary = (
-            f"Tổng ứng viên: {len(candidates)} | Đã test: {len(sample)} | "
+            f"Ứng viên: {len(candidates)} | Test CONNECT: {len(sample)} | "
             f"Sống: {len(self.working_proxies)} | Nguồn: {', '.join(src_logs)}"
         )
         print(f"[ProxyManager] {self.last_summary}")
@@ -157,7 +161,7 @@ class ProxyManager:
         async with self._lock:
             return await asyncio.to_thread(self._refresh_sync, force)
 
-    async def get_proxies(self, limit: int = 6, force_refresh: bool = False) -> list[str]:
+    async def get_proxies(self, limit: int = 3, force_refresh: bool = False) -> list[str]:
         if force_refresh or not self.working_proxies or (time.monotonic() - self.last_checked_at) >= self.ttl_seconds:
             await self.refresh(force=force_refresh)
         async with self._lock:
@@ -210,9 +214,9 @@ def build_ytdl_options(
         "no_warnings": True,
         "default_search": "ytsearch",
         "source_address": "0.0.0.0",
-        "socket_timeout": 12,
-        "retries": 2,
-        "fragment_retries": 2,
+        "socket_timeout": 10,
+        "retries": 1,
+        "fragment_retries": 1,
         "skip_download": extract_stream,
         "extractor_args": {
             "youtube": {
@@ -286,40 +290,49 @@ def format_duration(seconds: int | None) -> str:
         return f"{hrs}:{mins:02d}:{secs:02d}"
     return f"{mins}:{secs:02d}"
 
-def format_error_detail(exc: BaseException, max_len: int = 850) -> str:
+def format_error_detail(exc: BaseException, max_len: int = 320) -> str:
     msg = str(exc).strip() or exc.__class__.__name__
     msg = re.sub(r"\x1b\[[0-9;]*m", "", msg)
+    msg = re.sub(r"\s+", " ", msg)
     if len(msg) > max_len:
-        msg = msg[:max_len] + "... (xem đầy đủ trong log)"
+        msg = msg[:max_len] + "..."
     return msg
 
 def classify_ytdl_error(err_text: str) -> str:
     lower = err_text.lower()
-    if any(k in lower for k in ["requested format is not available", "format is not available"]):
-        return "🎞️ **Không có định dạng video/audio phù hợp cho yêu cầu hiện tại.**"
-    if any(k in lower for k in ["sign in to confirm", "bot", "429", "too many requests", "blocked", "captcha", "ip"]):
-        return "🚫 **YouTube yêu cầu xác thực bot / chặn IP.** Đã thử xoay proxy tự động; nếu vẫn lỗi hãy cập nhật `YTDL_COOKIES_B64`."
-    if any(k in lower for k in ["timed out", "connection", "network", "unreachable", "name or service not known", "proxy"]):
-        return "🌐 **Lỗi kết nối mạng hoặc proxy phản hồi chậm/chết.**"
+    if "tunnel connection failed" in lower or "proxy" in lower:
+        return "🌐 **Proxy gặp lỗi tunnel/kết nối.** Đã đánh dấu bỏ proxy lỗi và ưu tiên kết nối trực tiếp/cookie."
+    if "requested format is not available" in lower:
+        return "🎞️ **Không có định dạng video/audio phù hợp cho bài này.**"
+    if any(k in lower for k in ["sign in to confirm", "bot", "429", "too many requests", "blocked", "captcha"]):
+        return "🚫 **YouTube yêu cầu xác thực bot / chặn IP.** Hãy cập nhật `YTDL_COOKIES_B64` mới nếu cookie hết hạn."
+    if any(k in lower for k in ["timed out", "connection", "network", "unreachable"]):
+        return "🌐 **Lỗi kết nối mạng khi gọi YouTube.**"
     if any(k in lower for k in ["private video", "unavailable", "age-restricted", "members-only"]):
-        return "🔒 **Video riêng tư, giới hạn độ tuổi hoặc bị khóa theo vùng IP.**"
+        return "🔒 **Video riêng tư, giới hạn độ tuổi hoặc bị khóa vùng IP.**"
     return "⚠️ **Lỗi trích xuất dữ liệu từ yt-dlp.**"
 
 async def send_notice(guild_id: int, message: str):
     state = get_state(guild_id)
     if state.channel:
         try:
-            await state.channel.send(message)
+            await state.channel.send(clamp_discord_text(message))
         except Exception:
             pass
+
+async def safe_reply(interaction: discord.Interaction, content: str, ephemeral: bool = False):
+    safe_text = clamp_discord_text(content)
+    if interaction.response.is_done():
+        await interaction.followup.send(safe_text, ephemeral=ephemeral)
+    else:
+        await interaction.response.send_message(safe_text, ephemeral=ephemeral)
 
 # --- 5. SỰ KIỆN BOT & XỬ LÝ LỖI TOÀN CỤC ---
 @bot.event
 async def on_ready():
     print(f"🤖 Bot online: {bot.user} (ID: {bot.user.id})")
     print(f"🍪 Cookie: {'Đang bật (' + COOKIE_FILE + ')' if COOKIE_FILE else 'Chưa cấu hình'}")
-    print(f"🌐 Manual Proxy: {MANUAL_PROXY if MANUAL_PROXY else 'Không dùng (dùng auto-check proxy)'}")
-    # Khởi tạo pool proxy ngầm khi khởi động
+    print(f"🌐 Manual Proxy: {MANUAL_PROXY if MANUAL_PROXY else 'Không dùng (ưu tiên trực tiếp + auto-check proxy)'}")
     asyncio.create_task(proxy_manager.refresh(force=True))
     try:
         synced = await bot.tree.sync()
@@ -350,12 +363,8 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     detail = format_error_detail(error)
     cmd_name = interaction.command.name if interaction.command else "unknown"
     print(f"[Slash Error /{cmd_name}] {traceback.format_exc()}")
-    text = f"❌ **Lỗi thực thi lệnh `/{cmd_name}`:** `{detail}`"
     try:
-        if interaction.response.is_done():
-            await interaction.followup.send(text, ephemeral=True)
-        else:
-            await interaction.response.send_message(text, ephemeral=True)
+        await safe_reply(interaction, f"❌ **Lỗi thực thi lệnh `/{cmd_name}`:** `{detail}`", ephemeral=True)
     except Exception:
         pass
 
@@ -387,15 +396,14 @@ async def resolve_track(query_or_url: str, requester: str, need_stream: bool = F
     is_url = cleaned.startswith(("http://", "https://"))
     target = cleaned if is_url else f"ytsearch:{cleaned}"
 
-    # Danh sách lần thử: nếu có MANUAL_PROXY thì dùng trước; nếu không thì thử trực tiếp rồi fallback sang proxy tự check
     attempts: list[tuple[str, str | None]] = []
     if MANUAL_PROXY:
         attempts.append((f"Manual Proxy ({MANUAL_PROXY})", MANUAL_PROXY))
     else:
-        attempts.append(("Kết nối trực tiếp", None))
-        checked_proxies = await proxy_manager.get_proxies(limit=5)
+        attempts.append(("Trực tiếp", None))
+        checked_proxies = await proxy_manager.get_proxies(limit=3)
         for p in checked_proxies:
-            attempts.append((f"Auto Proxy ({p})", p))
+            attempts.append((f"Proxy ({p})", p))
 
     errors_log: list[str] = []
 
@@ -403,11 +411,11 @@ async def resolve_track(query_or_url: str, requester: str, need_stream: bool = F
         def _run(current_proxy=p_url):
             info = _ytdl_extract_sync(target, need_stream=need_stream, proxy_url=current_proxy)
             if not info:
-                return None, "yt-dlp trả về dữ liệu rỗng (`None`)."
+                return None, "yt-dlp trả về dữ liệu rỗng."
             if "entries" in info:
                 entries = [e for e in info["entries"] if e]
                 if not entries:
-                    return None, f"Không tìm thấy kết quả nào cho `{cleaned}`."
+                    return None, f"Không tìm thấy kết quả cho `{cleaned}`."
                 entry = entries[0]
             else:
                 entry = info
@@ -430,20 +438,21 @@ async def resolve_track(query_or_url: str, requester: str, need_stream: bool = F
                 return track, None
             errors_log.append(f"• **{label}:** {inner_err or 'Không lấy được stream URL.'}")
         except yt_dlp.utils.DownloadError as e:
-            raw = format_error_detail(e, max_len=350)
+            raw = format_error_detail(e, max_len=200)
+            print(f"[DownloadError via {label}] {e}")
             errors_log.append(f"• **{label}:** `{raw}`")
             if p_url and p_url != MANUAL_PROXY:
                 await proxy_manager.mark_bad(p_url)
         except Exception as e:
-            raw = format_error_detail(e, max_len=350)
+            raw = format_error_detail(e, max_len=200)
             print(f"[resolve_track error via {label}] {traceback.format_exc()}")
             errors_log.append(f"• **{label}:** `{raw}`")
             if p_url and p_url != MANUAL_PROXY:
                 await proxy_manager.mark_bad(p_url)
 
-    combined = "\n".join(errors_log[-5:])
+    combined = "\n".join(errors_log[-3:])
     hint = classify_ytdl_error(combined)
-    return None, f"{hint}\n**Chi tiết các lần thử:**\n{combined}"
+    return None, clamp_discord_text(f"{hint}\n{combined}")
 
 async def ensure_voice(interaction: discord.Interaction, voice_channel: discord.VoiceChannel) -> tuple[discord.VoiceClient | None, str | None]:
     guild = interaction.guild
@@ -468,26 +477,25 @@ async def ensure_voice(interaction: discord.Interaction, voice_channel: discord.
                 await vc.move_to(voice_channel)
             return vc, None
         except asyncio.TimeoutError as e:
-            last_err = f"Timeout khi kết nối voice (lần {attempt}/2): {format_error_detail(e)}"
+            last_err = f"Timeout kết nối voice (lần {attempt}/2): {format_error_detail(e, 150)}"
         except discord.ClientException as e:
-            last_err = f"Lỗi Discord Client (lần {attempt}/2): {format_error_detail(e)}"
+            last_err = f"Lỗi Discord Client (lần {attempt}/2): {format_error_detail(e, 150)}"
         except Exception as e:
-            last_err = f"Lỗi kết nối voice (lần {attempt}/2): {format_error_detail(e)}"
+            last_err = f"Lỗi kết nối voice (lần {attempt}/2): {format_error_detail(e, 150)}"
             print(f"[ensure_voice error] {traceback.format_exc()}")
 
         await asyncio.sleep(1.5)
         vc = guild.voice_client
 
-    return None, (
+    return None, clamp_discord_text(
         f"❌ **Không thể vào phòng voice `{voice_channel.name}`.**\n"
-        f"**Chi tiết:** `{last_err}`\n"
-        f"*Kiểm tra:* Quyền **Connect / Speak** của bot, `PyNaCl` / `davey`, và trạng thái voice của server."
+        f"**Chi tiết:** `{last_err}`"
     )
 
 def _after_play(error: BaseException | None, guild_id: int, voice_client: discord.VoiceClient):
     if error:
-        detail = format_error_detail(error)
-        print(f"[after_play error guild={guild_id}] {detail}")
+        detail = format_error_detail(error, 220)
+        print(f"[after_play error guild={guild_id}] {error}")
         asyncio.run_coroutine_threadsafe(
             send_notice(guild_id, f"⚠️ **Lỗi trong lúc phát nhạc:** `{detail}`"),
             bot.loop,
@@ -518,10 +526,7 @@ async def play_next_in_queue(guild_id: int, voice_client: discord.VoiceClient) -
             resolved, err = await resolve_track(track.query, track.requester, need_stream=True)
             if err or not resolved or not resolved.stream_url:
                 reason = err or "Không lấy được stream URL."
-                await send_notice(
-                    guild_id,
-                    f"⚠️ **Bỏ qua `{track.title}` vì lỗi lấy stream:**\n{reason}",
-                )
+                await send_notice(guild_id, f"⚠️ **Bỏ qua `{track.title}`:**\n{reason}")
                 continue
 
             track.title = resolved.title or track.title
@@ -545,11 +550,11 @@ async def play_next_in_queue(guild_id: int, voice_client: discord.VoiceClient) -
                 )
                 return track
             except Exception as e:
-                detail = format_error_detail(e)
+                detail = format_error_detail(e, 200)
                 print(f"[FFmpeg play error guild={guild_id}] {traceback.format_exc()}")
                 await send_notice(
                     guild_id,
-                    f"⚠️ **Không thể khởi tạo FFmpeg cho `{track.title}`**, chuyển bài tiếp theo...\n**Chi tiết:** `{detail}`",
+                    f"⚠️ **Lỗi FFmpeg cho `{track.title}`**, chuyển bài tiếp theo: `{detail}`",
                 )
 
         state.current = None
@@ -569,10 +574,10 @@ async def play(interaction: discord.Interaction, query: str):
     await interaction.response.defer()
 
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
-        return await interaction.followup.send("❌ Lệnh này chỉ dùng trong server.")
+        return await safe_reply(interaction, "❌ Lệnh này chỉ dùng trong server.")
 
     if not interaction.user.voice or not interaction.user.voice.channel:
-        return await interaction.followup.send("❌ Bạn cần vào một phòng voice trước khi dùng `/play`.")
+        return await safe_reply(interaction, "❌ Bạn cần vào một phòng voice trước khi dùng `/play`.")
 
     state = get_state(interaction.guild_id)
     if interaction.channel:
@@ -580,11 +585,11 @@ async def play(interaction: discord.Interaction, query: str):
 
     voice_client, vc_err = await ensure_voice(interaction, interaction.user.voice.channel)
     if vc_err or not voice_client:
-        return await interaction.followup.send(vc_err or "❌ Không thể kết nối voice.")
+        return await safe_reply(interaction, vc_err or "❌ Không thể kết nối voice.")
 
     track, err = await resolve_track(query, interaction.user.display_name, need_stream=False)
     if err or not track:
-        return await interaction.followup.send(err or "❌ Không tìm thấy bài hát.")
+        return await safe_reply(interaction, err or "❌ Không tìm thấy bài hát.")
 
     is_busy = voice_client.is_playing() or voice_client.is_paused()
     async with state.lock:
@@ -593,7 +598,8 @@ async def play(interaction: discord.Interaction, query: str):
 
     if is_busy:
         dur_text = format_duration(track.duration)
-        await interaction.followup.send(
+        await safe_reply(
+            interaction,
             f"✅ Đã thêm vào hàng chờ **#{pos}**: **{track.title}** (`{dur_text}`) — yêu cầu bởi *{track.requester}*"
         )
     else:
@@ -601,12 +607,14 @@ async def play(interaction: discord.Interaction, query: str):
         if started and voice_client.is_playing():
             dur_text = format_duration(started.duration)
             via_text = f" | Proxy: `{started.proxy_used}`" if started.proxy_used else ""
-            await interaction.followup.send(
+            await safe_reply(
+                interaction,
                 f"🎶 Đang phát: **{started.title}** (`{dur_text}`) — yêu cầu bởi *{started.requester}*{via_text}"
             )
         else:
-            await interaction.followup.send(
-                f"⚠️ Đã nhận **{track.title}** nhưng chưa bắt đầu phát được. Hãy kiểm tra thông báo lỗi ở trên hoặc xem log server."
+            await safe_reply(
+                interaction,
+                f"⚠️ Đã nhận **{track.title}** nhưng chưa bắt đầu phát được. Xem thông báo lỗi ở trên hoặc log server."
             )
 
 @bot.tree.command(name="proxycheck", description="Tải lại và kiểm tra danh sách proxy từ 5 nguồn")
@@ -614,7 +622,8 @@ async def proxycheck_cmd(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     summary = await proxy_manager.refresh(force=True)
     sample_list = ", ".join(f"`{p}`" for p in proxy_manager.working_proxies[:8]) or "*Không có proxy sống*"
-    await interaction.followup.send(
+    await safe_reply(
+        interaction,
         f"🔄 **Kết quả kiểm tra proxy:**\n{summary}\n**Top proxy sống:** {sample_list}",
         ephemeral=True,
     )
@@ -625,44 +634,45 @@ async def skip(interaction: discord.Interaction):
     if isinstance(vc, discord.VoiceClient) and (vc.is_playing() or vc.is_paused()):
         current_title = get_state(interaction.guild_id).current.title if interaction.guild_id and get_state(interaction.guild_id).current else "bài hiện tại"
         vc.stop()
-        await interaction.response.send_message(f"⏭️ Đã bỏ qua **{current_title}**.")
+        await safe_reply(interaction, f"⏭️ Đã bỏ qua **{current_title}**.")
     else:
-        await interaction.response.send_message("❌ Hiện không có bài hát nào đang phát hoặc tạm dừng.", ephemeral=True)
+        await safe_reply(interaction, "❌ Hiện không có bài hát nào đang phát hoặc tạm dừng.", ephemeral=True)
 
 @bot.tree.command(name="pause", description="Tạm dừng hoặc phát tiếp nhạc")
 async def pause_cmd(interaction: discord.Interaction):
     vc = interaction.guild.voice_client if interaction.guild else None
     if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
-        return await interaction.response.send_message("❌ Bot hiện không ở trong phòng voice nào.", ephemeral=True)
+        return await safe_reply(interaction, "❌ Bot hiện không ở trong phòng voice nào.", ephemeral=True)
 
     state = get_state(interaction.guild_id)
     if vc.is_playing():
         vc.pause()
         state.paused_at = time.monotonic()
-        await interaction.response.send_message("⏸️ Đã tạm dừng nhạc.")
+        await safe_reply(interaction, "⏸️ Đã tạm dừng nhạc.")
     elif vc.is_paused():
         vc.resume()
         if state.paused_at is not None:
             state.total_paused += time.monotonic() - state.paused_at
             state.paused_at = None
-        await interaction.response.send_message("▶️ Đã phát tiếp nhạc.")
+        await safe_reply(interaction, "▶️ Đã phát tiếp nhạc.")
     else:
-        await interaction.response.send_message("❌ Không có bài hát nào để tạm dừng/phát tiếp.", ephemeral=True)
+        await safe_reply(interaction, "❌ Không có bài hát nào để tạm dừng/phát tiếp.", ephemeral=True)
 
 @bot.tree.command(name="nowplaying", description="Xem thông tin bài hát đang phát")
 async def nowplaying_cmd(interaction: discord.Interaction):
     if not interaction.guild_id:
-        return await interaction.response.send_message("❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
+        return await safe_reply(interaction, "❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
     state = get_state(interaction.guild_id)
     vc = interaction.guild.voice_client if interaction.guild else None
     if not state.current or not isinstance(vc, discord.VoiceClient) or not (vc.is_playing() or vc.is_paused()):
-        return await interaction.response.send_message("🔇 Hiện không có bài hát nào đang phát.", ephemeral=True)
+        return await safe_reply(interaction, "🔇 Hiện không có bài hát nào đang phát.", ephemeral=True)
 
     status = "⏸️ Tạm dừng" if vc.is_paused() else "▶️ Đang phát"
     elapsed = format_duration(state.elapsed_seconds())
     total = format_duration(state.current.duration)
     proxy_info = f"\n🌐 Proxy: `{state.current.proxy_used}`" if state.current.proxy_used else ""
-    await interaction.response.send_message(
+    await safe_reply(
+        interaction,
         f"{status}: **{state.current.title}**\n"
         f"⏱️ Thời gian: `{elapsed} / {total}` | 👤 Yêu cầu: *{state.current.requester}*{proxy_info}"
     )
@@ -670,7 +680,7 @@ async def nowplaying_cmd(interaction: discord.Interaction):
 @bot.tree.command(name="queue", description="Xem danh sách bài hát trong hàng chờ")
 async def queue_cmd(interaction: discord.Interaction):
     if not interaction.guild_id:
-        return await interaction.response.send_message("❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
+        return await safe_reply(interaction, "❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
     state = get_state(interaction.guild_id)
     lines = []
     if state.current:
@@ -678,39 +688,39 @@ async def queue_cmd(interaction: discord.Interaction):
 
     if not state.queue:
         if not lines:
-            return await interaction.response.send_message("📭 Hàng chờ hiện đang trống.", ephemeral=True)
+            return await safe_reply(interaction, "📭 Hàng chờ hiện đang trống.", ephemeral=True)
         lines.append("\n*Hàng chờ tiếp theo đang trống.*")
-        return await interaction.response.send_message("\n".join(lines))
+        return await safe_reply(interaction, "\n".join(lines))
 
     lines.append("\n📜 **Tiếp theo:**")
-    for idx, item in enumerate(state.queue[:15], start=1):
+    for idx, item in enumerate(state.queue[:12], start=1):
         lines.append(f"**{idx}.** {item.title} (`{format_duration(item.duration)}`) — *{item.requester}*")
-    if len(state.queue) > 15:
-        lines.append(f"*...và {len(state.queue) - 15} bài khác.*")
+    if len(state.queue) > 12:
+        lines.append(f"*...và {len(state.queue) - 12} bài khác.*")
 
-    await interaction.response.send_message("\n".join(lines))
+    await safe_reply(interaction, "\n".join(lines))
 
 @bot.tree.command(name="remove", description="Xóa một bài khỏi hàng chờ theo số thứ tự")
 @app_commands.describe(index="Số thứ tự bài trong /queue (bắt đầu từ 1)")
 async def remove_cmd(interaction: discord.Interaction, index: int):
     if not interaction.guild_id:
-        return await interaction.response.send_message("❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
+        return await safe_reply(interaction, "❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
     state = get_state(interaction.guild_id)
     async with state.lock:
         if index < 1 or index > len(state.queue):
-            return await interaction.response.send_message("❌ Số thứ tự không hợp lệ. Hãy kiểm tra lại bằng `/queue`.", ephemeral=True)
+            return await safe_reply(interaction, "❌ Số thứ tự không hợp lệ. Hãy kiểm tra lại bằng `/queue`.", ephemeral=True)
         removed = state.queue.pop(index - 1)
-    await interaction.response.send_message(f"🗑️ Đã xóa khỏi hàng chờ: **{removed.title}**")
+    await safe_reply(interaction, f"🗑️ Đã xóa khỏi hàng chờ: **{removed.title}**")
 
 @bot.tree.command(name="clear", description="Xóa toàn bộ bài hát đang chờ (giữ bài hiện tại)")
 async def clear_cmd(interaction: discord.Interaction):
     if not interaction.guild_id:
-        return await interaction.response.send_message("❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
+        return await safe_reply(interaction, "❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
     state = get_state(interaction.guild_id)
     async with state.lock:
         count = len(state.queue)
         state.queue.clear()
-    await interaction.response.send_message(f"🧹 Đã xóa **{count}** bài khỏi hàng chờ.")
+    await safe_reply(interaction, f"🧹 Đã xóa **{count}** bài khỏi hàng chờ.")
 
 @bot.tree.command(name="stop", description="Dừng phát nhạc, xóa hàng chờ và rời phòng")
 async def stop_cmd(interaction: discord.Interaction):
@@ -727,9 +737,9 @@ async def stop_cmd(interaction: discord.Interaction):
     try:
         if vc and vc.is_connected():
             await vc.disconnect()
-        await interaction.response.send_message("⏹️ Đã dừng phát nhạc, dọn hàng chờ và rời phòng.")
+        await safe_reply(interaction, "⏹️ Đã dừng phát nhạc, dọn hàng chờ và rời phòng.")
     except Exception as e:
-        await interaction.response.send_message(f"⚠️ Đã dọn hàng chờ nhưng ngắt voice gặp lỗi: `{format_error_detail(e)}`")
+        await safe_reply(interaction, f"⚠️ Đã dọn hàng chờ nhưng ngắt voice gặp lỗi: `{format_error_detail(e, 200)}`")
 
 if __name__ == "__main__":
     token = os.environ.get("DISCORD_TOKEN", "").strip()
