@@ -460,7 +460,7 @@ class GuildPlayer:
         last = ""
         for attempt in range(1, 4):
             try:
-                self.vc = await channel.connect(timeout=30.0, reconnect=True, self_deaf=True)
+                self.vc = await channel.connect(timeout=30.0, reconnect=True, self_deaf=False)
                 if isinstance(channel, discord.StageChannel):
                     try:
                         await self.guild.me.edit(suppress=False)
@@ -901,6 +901,12 @@ async def do_enqueue(
     p.wakeup.set()
     if p.current is not None:
         p._prefetch_next()
+    me_vs = guild.me.voice
+    if me_vs and (me_vs.mute or me_vs.suppress):
+        await p.notify(
+            f"🔇 Bot đang bị **tắt tiếng** ở {channel.mention} (server mute hoặc Stage). "
+            "Hãy bỏ mute cho bot (chuột phải/nhấn giữ bot > Tắt tiếng máy chủ) rồi dùng lại."
+        )
 
     if len(tracks) == 1:
         t = tracks[0]
