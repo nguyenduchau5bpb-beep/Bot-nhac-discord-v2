@@ -6,10 +6,7 @@ import random
 import tempfile
 import traceback
 import asyncio
-import socket
-from urllib.request import Request, urlopen
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from flask import Flask
 from threading import Thread
 import discord
@@ -27,7 +24,7 @@ flask_app = Flask(__name__)
 @flask_app.route("/")
 @flask_app.route("/health")
 def health():
-    return "Bot nhạc Discord 24/7 đang hoạt động!", 200
+    return "Bot nhạc Discord đa kênh & đa nền tảng đang hoạt động!", 200
 
 def run_flask():
     port = int(os.environ.get("PORT", 8080))
@@ -36,155 +33,13 @@ def run_flask():
 def keep_alive():
     Thread(target=run_flask, daemon=True).start()
 
-# --- 2. PROXY SOURCES, AUTO FETCH & AUTO CHECK (HTTPS CONNECT) ---
-PROXY_SOURCES = [
-    "https://raw.githubusercontent.com/Monosans/proxy-list/main/proxies/http.txt",
-    "https://raw.githubusercontent.com/zaeem20/FREE_PROXY_LIST/master/http.txt",
-    "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/proxy.txt",
-    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
-    "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
-]
-
-HOST_PORT_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})\b")
-
-def clamp_discord_text(text: str, limit: int = 1800) -> str:
-    """Đảm bảo mọi tin nhắn Discord luôn nhỏ hơn giới hạn 2000 ký tự."""
-    if len(text) <= limit:
-        return text
-    return text[: limit - 26].rstrip() + "\n... (đã rút gọn cho Discord)"
-
-class ProxyManager:
-    def __init__(self, sources: list[str], ttl_seconds: int = 900, max_working: int = 25):
-        self.sources = sources
-        self.ttl_seconds = ttl_seconds
-        self.max_working = max_working
-        self.working_proxies: list[str] = []
-        self.bad_proxies: set[str] = set()
-        self.last_checked_at: float = 0.0
-        self.last_summary: str = "Chưa kiểm tra proxy."
-        self._lock = asyncio.Lock()
-
-    @staticmethod
-    def _normalize_proxy(raw_line: str) -> str | None:
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            return None
-        match = HOST_PORT_RE.search(line)
-        if not match:
-            return None
-        ip, port_str = match.group(1), match.group(2)
-        port = int(port_str)
-        if not (1 <= port <= 65535):
-            return None
-        octets = [int(x) for x in ip.split(".")]
-        if any(o < 0 or o > 255 for o in octets):
-            return None
-        if octets[0] in (0, 10, 127) or (octets[0] == 192 and octets[1] == 168) or (octets[0] == 172 and 16 <= octets[1] <= 31):
-            return None
-        return f"http://{ip}:{port}"
-
-    def _fetch_all_raw_proxies(self) -> tuple[list[str], list[str]]:
-        collected: set[str] = set()
-        source_logs: list[str] = []
-        for url in self.sources:
-            try:
-                req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urlopen(req, timeout=8) as resp:
-                    text = resp.read().decode("utf-8", errors="ignore")
-                before_cnt = len(collected)
-                for line in text.splitlines():
-                    norm = self._normalize_proxy(line)
-                    if norm:
-                        collected.add(norm)
-                added = len(collected) - before_cnt
-                source_logs.append(f"{url.split('/')[3]}: +{added}")
-            except Exception as e:
-                source_logs.append(f"{url.split('/')[3]}: lỗi ({e.__class__.__name__})")
-        return list(collected), source_logs
-
-    @staticmethod
-    def _check_single_proxy(proxy_url: str, timeout: float = 3.0) -> tuple[str | None, float]:
-        """Kiểm tra proxy có hỗ trợ CONNECT tới YouTube HTTPS (port 443) hay không."""
-        try:
-            without_scheme = proxy_url.replace("http://", "", 1)
-            host, port_s = without_scheme.rsplit(":", 1)
-            port = int(port_s)
-            start = time.monotonic()
-
-            with socket.create_connection((host, port), timeout=timeout) as sock:
-                sock.settimeout(timeout)
-                connect_req = b"CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n\r\n"
-                sock.sendall(connect_req)
-                resp = sock.recv(256).decode("utf-8", errors="ignore")
-                first_line = resp.splitlines()[0] if resp else ""
-                if " 200 " not in first_line and not first_line.endswith("200"):
-                    return None, 999.0
-                latency = time.monotonic() - start
-                return proxy_url, latency
-        except Exception:
-            return None, 999.0
-
-    def _refresh_sync(self, force: bool = False) -> str:
-        now = time.monotonic()
-        if not force and self.working_proxies and (now - self.last_checked_at) < self.ttl_seconds:
-            return self.last_summary
-
-        candidates, src_logs = self._fetch_all_raw_proxies()
-        filtered = [p for p in candidates if p not in self.bad_proxies]
-        if not filtered:
-            self.bad_proxies.clear()
-            filtered = candidates
-
-        random.shuffle(filtered)
-        sample = filtered[:250]
-        alive_with_latency: list[tuple[str, float]] = []
-
-        if sample:
-            with ThreadPoolExecutor(max_workers=35) as pool:
-                futures = [pool.submit(self._check_single_proxy, p, 2.8) for p in sample]
-                for fut in as_completed(futures):
-                    ok_proxy, lat = fut.result()
-                    if ok_proxy:
-                        alive_with_latency.append((ok_proxy, lat))
-
-        alive_with_latency.sort(key=lambda item: item[1])
-        self.working_proxies = [p for p, _ in alive_with_latency[: self.max_working]]
-        self.last_checked_at = time.monotonic()
-        self.last_summary = (
-            f"Ứng viên: {len(candidates)} | Test CONNECT: {len(sample)} | "
-            f"Sống: {len(self.working_proxies)} | Nguồn: {', '.join(src_logs)}"
-        )
-        print(f"[ProxyManager] {self.last_summary}")
-        return self.last_summary
-
-    async def refresh(self, force: bool = False) -> str:
-        async with self._lock:
-            return await asyncio.to_thread(self._refresh_sync, force)
-
-    async def get_proxies(self, limit: int = 3, force_refresh: bool = False) -> list[str]:
-        if force_refresh or not self.working_proxies or (time.monotonic() - self.last_checked_at) >= self.ttl_seconds:
-            await self.refresh(force=force_refresh)
-        async with self._lock:
-            alive = [p for p in self.working_proxies if p not in self.bad_proxies]
-            if not alive:
-                alive = list(self.working_proxies)
-            return alive[:limit]
-
-    async def mark_bad(self, proxy_url: str):
-        async with self._lock:
-            self.bad_proxies.add(proxy_url)
-            if proxy_url in self.working_proxies:
-                self.working_proxies.remove(proxy_url)
-
-proxy_manager = ProxyManager(PROXY_SOURCES)
-
-# --- 3. CẤU HÌNH COOKIE / PROXY CHỐNG CHẶN IP ---
+# --- 2. CẤU HÌNH COOKIE / PROXY CHO YT-DLP ---
 def setup_cookie_file() -> str | None:
     env_path = os.environ.get("YTDL_COOKIES_FILE", "").strip()
     if env_path:
         if os.path.exists(env_path):
             return env_path
-        print(f"⚠️ YTDL_COOKIES_FILE trỏ tới đường dẫn không tồn tại: {env_path}")
+        print(f"⚠️ YTDL_COOKIES_FILE không tồn tại: {env_path}")
 
     b64_raw = os.environ.get("YTDL_COOKIES_B64", "").strip()
     if b64_raw:
@@ -196,40 +51,62 @@ def setup_cookie_file() -> str | None:
             tmp.close()
             return tmp.name
         except Exception as e:
-            print(f"❌ Không thể giải mã YTDL_COOKIES_B64: {e}")
+            print(f"❌ Lỗi giải mã YTDL_COOKIES_B64: {e}")
 
     return None
 
 COOKIE_FILE = setup_cookie_file()
 MANUAL_PROXY = os.environ.get("YTDL_PROXY", "").strip() or None
 
+def clamp_discord_text(text: str, limit: int = 1850) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 26].rstrip() + "\n... (đã rút gọn cho Discord)"
+
+def format_duration(seconds: int | None) -> str:
+    if not seconds or seconds < 0:
+        return "Live / Không rõ"
+    mins, secs = divmod(int(seconds), 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs}:{mins:02d}:{secs:02d}"
+    return f"{mins}:{secs:02d}"
+
+def format_error_detail(exc: BaseException, max_len: int = 240) -> str:
+    msg = str(exc).strip() or exc.__class__.__name__
+    msg = re.sub(r"\x1b\[[0-9;]*m", "", msg)
+    msg = re.sub(r"\s+", " ", msg)
+    if len(msg) > max_len:
+        msg = msg[:max_len] + "..."
+    return msg
+
 def build_ytdl_options(
     extract_stream: bool = True,
     loose_format: bool = False,
-    proxy_url: str | None = None,
+    use_youtube_clients: bool = True,
 ) -> dict:
     opts = {
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "default_search": "ytsearch",
         "source_address": "0.0.0.0",
-        "socket_timeout": 10,
-        "retries": 1,
-        "fragment_retries": 1,
+        "socket_timeout": 12,
+        "retries": 2,
+        "fragment_retries": 2,
         "skip_download": extract_stream,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["web", "mweb"],
-            }
-        },
     }
     if not loose_format:
-        opts["format"] = "bestaudio/best"
+        opts["format"] = "bestaudio/best/best"
+    if use_youtube_clients:
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["web_safari", "web"],
+            }
+        }
     if COOKIE_FILE:
         opts["cookiefile"] = COOKIE_FILE
-    if proxy_url:
-        opts["proxy"] = proxy_url
+    if MANUAL_PROXY:
+        opts["proxy"] = MANUAL_PROXY
     return opts
 
 FFMPEG_OPTIONS = {
@@ -240,30 +117,40 @@ FFMPEG_OPTIONS = {
     "options": "-vn",
 }
 
-# --- 4. CẤU TRÚC DỮ LIỆU & TRẠNG THÁI ---
+# --- 3. VOICE CLIENT ĐỘC LẬP CHO TỪNG KÊNH TRONG 1 SERVER ---
+class MultiChannelVoiceClient(discord.VoiceClient):
+    """
+    Cho phép bot kết nối và phát nhạc đồng thời ở nhiều kênh voice trong cùng một Guild
+    bằng cách không ghi đè vào một slot guild.voice_client duy nhất.
+    """
+    pass
+
+# --- 4. CẤU TRÚC BÀI HÁT & PHÒNG PHÁT NHẠC ---
 @dataclass
 class Track:
     title: str
     webpage_url: str
     query: str
+    platform: str
     duration: int | None
     requester: str
     stream_url: str | None = None
-    proxy_used: str | None = None
 
 @dataclass
-class GuildPlayerState:
-    queue: list[Track]
+class RoomPlayer:
+    guild_id: int
+    channel_id: int
+    channel_name: str
+    voice_client: MultiChannelVoiceClient | None = None
+    queue: list[Track] = field(default_factory=list)
     current: Track | None = None
+    loop_mode: str = "off"  # off | track | queue
+    stay_247: bool = False
     started_at: float | None = None
     paused_at: float | None = None
     total_paused: float = 0.0
-    channel: discord.abc.Messageable | None = None
-    lock: asyncio.Lock = None
-
-    def __post_init__(self):
-        if self.lock is None:
-            self.lock = asyncio.Lock()
+    text_channel: discord.abc.Messageable | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def elapsed_seconds(self) -> int:
         if self.started_at is None:
@@ -271,104 +158,73 @@ class GuildPlayerState:
         now = self.paused_at if self.paused_at is not None else time.monotonic()
         return max(0, int(now - self.started_at - self.total_paused))
 
+    def is_playing(self) -> bool:
+        return bool(self.voice_client and self.voice_client.is_connected() and self.voice_client.is_playing())
+
+    def is_paused(self) -> bool:
+        return bool(self.voice_client and self.voice_client.is_connected() and self.voice_client.is_paused())
+
+    def is_busy(self) -> bool:
+        return self.is_playing() or self.is_paused()
+
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-player_states: dict[int, GuildPlayerState] = {}
+# Key: (guild_id, voice_channel_id)
+rooms: dict[tuple[int, int], RoomPlayer] = {}
 
-def get_state(guild_id: int) -> GuildPlayerState:
-    if guild_id not in player_states:
-        player_states[guild_id] = GuildPlayerState(queue=[])
-    return player_states[guild_id]
+def get_room(guild_id: int, voice_channel: discord.VoiceChannel | discord.StageChannel) -> RoomPlayer:
+    key = (guild_id, voice_channel.id)
+    if key not in rooms:
+        rooms[key] = RoomPlayer(
+            guild_id=guild_id,
+            channel_id=voice_channel.id,
+            channel_name=voice_channel.name,
+        )
+    else:
+        rooms[key].channel_name = voice_channel.name
+    return rooms[key]
 
-def format_duration(seconds: int | None) -> str:
-    if not seconds or seconds < 0:
-        return "Không rõ"
-    mins, secs = divmod(int(seconds), 60)
-    hrs, mins = divmod(mins, 60)
-    if hrs > 0:
-        return f"{hrs}:{mins:02d}:{secs:02d}"
-    return f"{mins}:{secs:02d}"
+def get_guild_rooms(guild_id: int) -> list[RoomPlayer]:
+    return [r for (gid, _), r in rooms.items() if gid == guild_id]
 
-def format_error_detail(exc: BaseException, max_len: int = 320) -> str:
-    msg = str(exc).strip() or exc.__class__.__name__
-    msg = re.sub(r"\x1b\[[0-9;]*m", "", msg)
-    msg = re.sub(r"\s+", " ", msg)
-    if len(msg) > max_len:
-        msg = msg[:max_len] + "..."
-    return msg
-
-def classify_ytdl_error(err_text: str) -> str:
-    lower = err_text.lower()
-    if "tunnel connection failed" in lower or "proxy" in lower:
-        return "🌐 **Proxy gặp lỗi tunnel/kết nối.** Đã đánh dấu bỏ proxy lỗi và ưu tiên kết nối trực tiếp/cookie."
-    if "requested format is not available" in lower:
-        return "🎞️ **Không có định dạng video/audio phù hợp cho bài này.**"
-    if any(k in lower for k in ["sign in to confirm", "bot", "429", "too many requests", "blocked", "captcha"]):
-        return "🚫 **YouTube yêu cầu xác thực bot / chặn IP.** Hãy cập nhật `YTDL_COOKIES_B64` mới nếu cookie hết hạn."
-    if any(k in lower for k in ["timed out", "connection", "network", "unreachable"]):
-        return "🌐 **Lỗi kết nối mạng khi gọi YouTube.**"
-    if any(k in lower for k in ["private video", "unavailable", "age-restricted", "members-only"]):
-        return "🔒 **Video riêng tư, giới hạn độ tuổi hoặc bị khóa vùng IP.**"
-    return "⚠️ **Lỗi trích xuất dữ liệu từ yt-dlp.**"
-
-async def send_notice(guild_id: int, message: str):
-    state = get_state(guild_id)
-    if state.channel:
+async def notify_room(room: RoomPlayer, content: str):
+    if room.text_channel:
         try:
-            await state.channel.send(clamp_discord_text(message))
+            await room.text_channel.send(clamp_discord_text(content))
         except Exception:
             pass
 
-async def safe_reply(interaction: discord.Interaction, content: str, ephemeral: bool = False):
-    safe_text = clamp_discord_text(content)
+async def safe_reply(interaction: discord.Interaction, content: str, view: discord.ui.View | None = None, ephemeral: bool = False):
+    text = clamp_discord_text(content)
+    kwargs = {"ephemeral": ephemeral}
+    if view is not None:
+        kwargs["view"] = view
     if interaction.response.is_done():
-        await interaction.followup.send(safe_text, ephemeral=ephemeral)
+        await interaction.followup.send(text, **kwargs)
     else:
-        await interaction.response.send_message(safe_text, ephemeral=ephemeral)
+        await interaction.response.send_message(text, **kwargs)
 
-# --- 5. SỰ KIỆN BOT & XỬ LÝ LỖI TOÀN CỤC ---
-@bot.event
-async def on_ready():
-    print(f"🤖 Bot online: {bot.user} (ID: {bot.user.id})")
-    print(f"🍪 Cookie: {'Đang bật (' + COOKIE_FILE + ')' if COOKIE_FILE else 'Chưa cấu hình'}")
-    print(f"🌐 Manual Proxy: {MANUAL_PROXY if MANUAL_PROXY else 'Không dùng (ưu tiên trực tiếp + auto-check proxy)'}")
-    asyncio.create_task(proxy_manager.refresh(force=True))
-    try:
-        synced = await bot.tree.sync()
-        print(f"✅ Đã đồng bộ {len(synced)} lệnh Slash!")
-    except Exception as e:
-        print(f"❌ Lỗi đồng bộ lệnh Slash: {e}")
+# --- 5. TRÍCH XUẤT & TÌM KIẾM ĐA NỀN TẢNG ---
+def detect_platform_name(extractor: str | None, url: str) -> str:
+    ext = (extractor or "").lower()
+    u = url.lower()
+    if "youtube" in ext or "youtu.be" in u or "youtube.com" in u:
+        return "YouTube"
+    if "soundcloud" in ext or "soundcloud.com" in u:
+        return "SoundCloud"
+    if "bandcamp" in ext or "bandcamp.com" in u:
+        return "Bandcamp"
+    if "mixcloud" in ext or "mixcloud.com" in u:
+        return "Mixcloud"
+    if "twitch" in ext or "twitch.tv" in u:
+        return "Twitch"
+    if "vimeo" in ext or "vimeo.com" in u:
+        return "Vimeo"
+    if "generic" in ext:
+        return "Direct Audio"
+    return extractor or "Web Media"
 
-@bot.event
-async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-    if not member.guild or member.bot:
-        return
-    vc = member.guild.voice_client
-    if isinstance(vc, discord.VoiceClient) and vc.is_connected() and vc.channel:
-        non_bots = [m for m in vc.channel.members if not m.bot]
-        if len(non_bots) == 0:
-            state = get_state(member.guild.id)
-            async with state.lock:
-                state.queue.clear()
-                state.current = None
-            try:
-                await vc.disconnect()
-                await send_notice(member.guild.id, "👋 Không còn ai trong phòng voice, bot đã tự rời và dọn hàng chờ.")
-            except Exception as e:
-                print(f"[auto leave error guild={member.guild.id}] {e}")
-
-@bot.tree.error
-async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    detail = format_error_detail(error)
-    cmd_name = interaction.command.name if interaction.command else "unknown"
-    print(f"[Slash Error /{cmd_name}] {traceback.format_exc()}")
-    try:
-        await safe_reply(interaction, f"❌ **Lỗi thực thi lệnh `/{cmd_name}`:** `{detail}`", ephemeral=True)
-    except Exception:
-        pass
-
-# --- 6. TÌM KIẾM, XOAY PROXY, LẤY STREAM & KẾT NỐI VOICE ---
 def _extract_stream_url(info: dict) -> str | None:
     if info.get("url"):
         return info["url"]
@@ -381,365 +237,615 @@ def _extract_stream_url(info: dict) -> str | None:
         return any_audio[-1]["url"]
     return None
 
-def _ytdl_extract_sync(target: str, need_stream: bool, proxy_url: str | None) -> dict:
+def _extract_once_sync(target: str, need_stream: bool, is_youtube: bool) -> dict:
     try:
-        with yt_dlp.YoutubeDL(build_ytdl_options(extract_stream=need_stream, loose_format=False, proxy_url=proxy_url)) as ytdl:
+        with yt_dlp.YoutubeDL(
+            build_ytdl_options(
+                extract_stream=need_stream,
+                loose_format=False,
+                use_youtube_clients=is_youtube,
+            )
+        ) as ytdl:
             return ytdl.extract_info(target, download=False)
     except yt_dlp.utils.DownloadError as e:
         if "requested format is not available" in str(e).lower():
-            with yt_dlp.YoutubeDL(build_ytdl_options(extract_stream=need_stream, loose_format=True, proxy_url=proxy_url)) as ytdl:
+            with yt_dlp.YoutubeDL(
+                build_ytdl_options(
+                    extract_stream=need_stream,
+                    loose_format=True,
+                    use_youtube_clients=is_youtube,
+                )
+            ) as ytdl:
                 return ytdl.extract_info(target, download=False)
         raise
 
-async def resolve_track(query_or_url: str, requester: str, need_stream: bool = False) -> tuple[Track | None, str | None]:
+async def resolve_multiplatform_track(
+    query_or_url: str,
+    requester: str,
+    source_mode: str = "auto",
+    need_stream: bool = False,
+) -> tuple[Track | None, str | None]:
+    """
+    source_mode:
+    - 'auto': Nếu là URL thì chạy trực tiếp URL; nếu là từ khóa thì thử ytsearch -> scsearch.
+    - 'youtube': Chỉ tìm trên YouTube (ytsearch).
+    - 'soundcloud': Chỉ tìm trên SoundCloud (scsearch).
+    """
     cleaned = query_or_url.strip()
     is_url = cleaned.startswith(("http://", "https://"))
-    target = cleaned if is_url else f"ytsearch:{cleaned}"
 
-    attempts: list[tuple[str, str | None]] = []
-    if MANUAL_PROXY:
-        attempts.append((f"Manual Proxy ({MANUAL_PROXY})", MANUAL_PROXY))
+    if is_url:
+        candidates = [("URL trực tiếp", cleaned, ("youtube.com" in cleaned.lower() or "youtu.be" in cleaned.lower()))]
+    elif source_mode == "soundcloud":
+        candidates = [("SoundCloud", f"scsearch1:{cleaned}", False)]
+    elif source_mode == "youtube":
+        candidates = [("YouTube", f"ytsearch1:{cleaned}", True)]
     else:
-        attempts.append(("Trực tiếp", None))
-        checked_proxies = await proxy_manager.get_proxies(limit=3)
-        for p in checked_proxies:
-            attempts.append((f"Proxy ({p})", p))
+        candidates = [
+            ("YouTube", f"ytsearch1:{cleaned}", True),
+            ("SoundCloud", f"scsearch1:{cleaned}", False),
+        ]
 
-    errors_log: list[str] = []
+    errors: list[str] = []
 
-    for label, p_url in attempts:
-        def _run(current_proxy=p_url):
-            info = _ytdl_extract_sync(target, need_stream=need_stream, proxy_url=current_proxy)
+    for label, target, is_yt in candidates:
+        def _run(t=target, yt_flag=is_yt):
+            info = _extract_once_sync(t, need_stream=need_stream, is_youtube=yt_flag)
             if not info:
-                return None, "yt-dlp trả về dữ liệu rỗng."
+                return None, "Không nhận được dữ liệu từ nguồn."
             if "entries" in info:
                 entries = [e for e in info["entries"] if e]
                 if not entries:
-                    return None, f"Không tìm thấy kết quả cho `{cleaned}`."
+                    return None, f"Không có kết quả cho `{cleaned}`."
                 entry = entries[0]
             else:
                 entry = info
 
             webpage_url = entry.get("webpage_url") or (cleaned if is_url else "")
+            platform = detect_platform_name(entry.get("extractor_key") or entry.get("extractor"), webpage_url or target)
             stream_url = _extract_stream_url(entry) if need_stream else None
+
             return Track(
                 title=entry.get("title") or "Unknown",
                 webpage_url=webpage_url,
-                query=webpage_url or cleaned,
+                query=webpage_url or target,
+                platform=platform,
                 duration=entry.get("duration"),
                 requester=requester,
                 stream_url=stream_url,
-                proxy_used=current_proxy,
             ), None
 
         try:
             track, inner_err = await asyncio.to_thread(_run)
             if track and (not need_stream or track.stream_url):
                 return track, None
-            errors_log.append(f"• **{label}:** {inner_err or 'Không lấy được stream URL.'}")
+            errors.append(f"• **{label}:** {inner_err or 'Không lấy được stream URL.'}")
         except yt_dlp.utils.DownloadError as e:
-            raw = format_error_detail(e, max_len=200)
-            print(f"[DownloadError via {label}] {e}")
-            errors_log.append(f"• **{label}:** `{raw}`")
-            if p_url and p_url != MANUAL_PROXY:
-                await proxy_manager.mark_bad(p_url)
+            raw = format_error_detail(e, max_len=190)
+            print(f"[DownloadError {label}] {e}")
+            errors.append(f"• **{label}:** `{raw}`")
         except Exception as e:
-            raw = format_error_detail(e, max_len=200)
-            print(f"[resolve_track error via {label}] {traceback.format_exc()}")
-            errors_log.append(f"• **{label}:** `{raw}`")
-            if p_url and p_url != MANUAL_PROXY:
-                await proxy_manager.mark_bad(p_url)
+            raw = format_error_detail(e, max_len=190)
+            print(f"[resolve_multiplatform_track {label}] {traceback.format_exc()}")
+            errors.append(f"• **{label}:** `{raw}`")
 
-    combined = "\n".join(errors_log[-3:])
-    hint = classify_ytdl_error(combined)
-    return None, clamp_discord_text(f"{hint}\n{combined}")
+    joined = "\n".join(errors)
+    return None, clamp_discord_text(f"❌ **Không tìm/phát được bài hát trên các nguồn đã thử:**\n{joined}")
 
-async def ensure_voice(interaction: discord.Interaction, voice_channel: discord.VoiceChannel) -> tuple[discord.VoiceClient | None, str | None]:
-    guild = interaction.guild
-    if not guild:
-        return None, "❌ Không tìm thấy thông tin server."
-
-    vc = guild.voice_client
+# --- 6. QUẢN LÝ KẾT NỐI VOICE ĐỘC LẬP TỪNG KÊNH ---
+async def ensure_room_voice(room: RoomPlayer, voice_channel: discord.VoiceChannel | discord.StageChannel) -> tuple[MultiChannelVoiceClient | None, str | None]:
+    vc = room.voice_client
     last_err = ""
 
     for attempt in range(1, 3):
         try:
-            if vc is None:
-                vc = await voice_channel.connect(timeout=25.0, reconnect=True)
+            if vc is not None and vc.is_connected():
+                if vc.channel and vc.channel.id != voice_channel.id:
+                    await vc.move_to(voice_channel)
                 return vc, None
-            if not isinstance(vc, discord.VoiceClient):
-                return None, f"❌ Voice client hiện tại không hỗ trợ phát nhạc (`{type(vc).__name__}`)."
-            if not vc.is_connected():
-                await vc.disconnect(force=True)
-                vc = await voice_channel.connect(timeout=25.0, reconnect=True)
-                return vc, None
-            if vc.channel != voice_channel:
-                await vc.move_to(voice_channel)
+
+            if vc is not None:
+                try:
+                    await vc.disconnect(force=True)
+                except Exception:
+                    pass
+
+            vc = await voice_channel.connect(
+                timeout=25.0,
+                reconnect=True,
+                cls=MultiChannelVoiceClient,
+            )
+            room.voice_client = vc
             return vc, None
         except asyncio.TimeoutError as e:
-            last_err = f"Timeout kết nối voice (lần {attempt}/2): {format_error_detail(e, 150)}"
+            last_err = f"Hết thời gian chờ kết nối voice (lần {attempt}/2): {format_error_detail(e, 140)}"
         except discord.ClientException as e:
-            last_err = f"Lỗi Discord Client (lần {attempt}/2): {format_error_detail(e, 150)}"
+            last_err = f"Lỗi Discord Voice Client (lần {attempt}/2): {format_error_detail(e, 140)}"
         except Exception as e:
-            last_err = f"Lỗi kết nối voice (lần {attempt}/2): {format_error_detail(e, 150)}"
-            print(f"[ensure_voice error] {traceback.format_exc()}")
+            last_err = f"Lỗi kết nối voice (lần {attempt}/2): {format_error_detail(e, 140)}"
+            print(f"[ensure_room_voice error] {traceback.format_exc()}")
 
         await asyncio.sleep(1.5)
-        vc = guild.voice_client
 
     return None, clamp_discord_text(
-        f"❌ **Không thể vào phòng voice `{voice_channel.name}`.**\n"
-        f"**Chi tiết:** `{last_err}`"
+        f"❌ **Không thể vào phòng `{voice_channel.name}`.**\n"
+        f"**Chi tiết:** `{last_err}`\n"
+        f"*Gợi ý:* Kiểm tra quyền **Connect / Speak** của bot ở phòng voice này."
     )
 
-def _after_play(error: BaseException | None, guild_id: int, voice_client: discord.VoiceClient):
+def _after_room_play(error: BaseException | None, guild_id: int, channel_id: int):
+    room = rooms.get((guild_id, channel_id))
+    if not room:
+        return
+
     if error:
-        detail = format_error_detail(error, 220)
-        print(f"[after_play error guild={guild_id}] {error}")
+        detail = format_error_detail(error, 200)
+        print(f"[after_room_play error guild={guild_id} ch={channel_id}] {error}")
         asyncio.run_coroutine_threadsafe(
-            send_notice(guild_id, f"⚠️ **Lỗi trong lúc phát nhạc:** `{detail}`"),
+            notify_room(room, f"⚠️ **Lỗi phát nhạc tại `{room.channel_name}`:** `{detail}`"),
             bot.loop,
         )
 
     fut = asyncio.run_coroutine_threadsafe(
-        play_next_in_queue(guild_id, voice_client),
+        advance_room_queue(room),
         bot.loop,
     )
     try:
         fut.result(timeout=25)
     except Exception as e:
-        print(f"[play_next_in_queue future error guild={guild_id}] {traceback.format_exc()}")
+        print(f"[advance_room_queue future error] {traceback.format_exc()}")
 
-async def play_next_in_queue(guild_id: int, voice_client: discord.VoiceClient) -> Track | None:
-    state = get_state(guild_id)
-    async with state.lock:
-        if not voice_client or not voice_client.is_connected():
-            state.queue.clear()
-            state.current = None
-            state.started_at = None
-            state.paused_at = None
-            state.total_paused = 0.0
+async def advance_room_queue(room: RoomPlayer) -> Track | None:
+    async with room.lock:
+        vc = room.voice_client
+        if not vc or not vc.is_connected():
+            room.queue.clear()
+            room.current = None
+            room.started_at = None
+            room.paused_at = None
+            room.total_paused = 0.0
             return None
 
-        while state.queue:
-            track = state.queue.pop(0)
-            resolved, err = await resolve_track(track.query, track.requester, need_stream=True)
+        # Xử lý chế độ lặp trước khi lấy bài tiếp theo
+        if room.current is not None:
+            if room.loop_mode == "track":
+                room.queue.insert(0, room.current)
+            elif room.loop_mode == "queue":
+                room.queue.append(room.current)
+
+        while room.queue:
+            next_track = room.queue.pop(0)
+            source_hint = "soundcloud" if next_track.platform == "SoundCloud" and not next_track.query.startswith("http") else "auto"
+            resolved, err = await resolve_multiplatform_track(
+                next_track.query,
+                next_track.requester,
+                source_mode=source_hint,
+                need_stream=True,
+            )
             if err or not resolved or not resolved.stream_url:
-                reason = err or "Không lấy được stream URL."
-                await send_notice(guild_id, f"⚠️ **Bỏ qua `{track.title}`:**\n{reason}")
+                await notify_room(
+                    room,
+                    f"⚠️ **Bỏ qua `{next_track.title}`** tại phòng `{room.channel_name}`:\n{err or 'Không lấy được stream.'}",
+                )
                 continue
 
-            track.title = resolved.title or track.title
-            track.webpage_url = resolved.webpage_url or track.webpage_url
-            track.duration = resolved.duration if resolved.duration is not None else track.duration
-            track.stream_url = resolved.stream_url
-            track.proxy_used = resolved.proxy_used
+            next_track.title = resolved.title or next_track.title
+            next_track.webpage_url = resolved.webpage_url or next_track.webpage_url
+            next_track.platform = resolved.platform or next_track.platform
+            next_track.duration = resolved.duration if resolved.duration is not None else next_track.duration
+            next_track.stream_url = resolved.stream_url
 
             try:
-                ffmpeg_opts = dict(FFMPEG_OPTIONS)
-                if track.proxy_used:
-                    ffmpeg_opts["before_options"] = f'-http_proxy {track.proxy_used} ' + ffmpeg_opts["before_options"]
-                source = discord.FFmpegPCMAudio(track.stream_url, **ffmpeg_opts)
-                state.current = track
-                state.started_at = time.monotonic()
-                state.paused_at = None
-                state.total_paused = 0.0
-                voice_client.play(
-                    source,
-                    after=lambda err: _after_play(err, guild_id, voice_client),
+                audio_source = discord.FFmpegPCMAudio(next_track.stream_url, **FFMPEG_OPTIONS)
+                room.current = next_track
+                room.started_at = time.monotonic()
+                room.paused_at = None
+                room.total_paused = 0.0
+                vc.play(
+                    audio_source,
+                    after=lambda err, gid=room.guild_id, cid=room.channel_id: _after_room_play(err, gid, cid),
                 )
-                return track
+                return next_track
             except Exception as e:
-                detail = format_error_detail(e, 200)
-                print(f"[FFmpeg play error guild={guild_id}] {traceback.format_exc()}")
-                await send_notice(
-                    guild_id,
-                    f"⚠️ **Lỗi FFmpeg cho `{track.title}`**, chuyển bài tiếp theo: `{detail}`",
+                detail = format_error_detail(e, 180)
+                print(f"[FFmpeg error room={room.channel_id}] {traceback.format_exc()}")
+                await notify_room(
+                    room,
+                    f"⚠️ **Lỗi FFmpeg cho `{next_track.title}`** tại `{room.channel_name}`, đang chuyển bài kế tiếp: `{detail}`",
                 )
 
-        state.current = None
-        state.started_at = None
-        state.paused_at = None
-        state.total_paused = 0.0
-        try:
-            await voice_client.disconnect()
-        except Exception as e:
-            print(f"[disconnect error guild={guild_id}] {e}")
+        # Hết nhạc
+        room.current = None
+        room.started_at = None
+        room.paused_at = None
+        room.total_paused = 0.0
+
+        if not room.stay_247:
+            try:
+                await vc.disconnect()
+            except Exception as e:
+                print(f"[disconnect room error] {e}")
+            room.voice_client = None
         return None
 
-# --- 7. SLASH COMMANDS ---
-@bot.tree.command(name="play", description="Tìm và phát nhạc từ YouTube / URL")
-@app_commands.describe(query="Tên bài hát hoặc link YouTube")
-async def play(interaction: discord.Interaction, query: str):
+# --- 7. BẢNG NÚT ĐIỀU KHIỂN NHANH CHO TỪNG PHÒNG ---
+class RoomControlView(discord.ui.View):
+    def __init__(self, guild_id: int, channel_id: int):
+        super().__init__(timeout=None)
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+
+    def _get_target_room(self, interaction: discord.Interaction) -> tuple[RoomPlayer | None, str | None]:
+        room = rooms.get((self.guild_id, self.channel_id))
+        if not room or not room.voice_client or not room.voice_client.is_connected():
+            return None, "❌ Phòng phát nhạc này hiện không còn hoạt động."
+        if isinstance(interaction.user, discord.Member):
+            if not interaction.user.voice or not interaction.user.voice.channel or interaction.user.voice.channel.id != self.channel_id:
+                return None, f"❌ Bạn cần ở trong phòng voice **{room.channel_name}** để bấm nút điều khiển phòng này."
+        return room, None
+
+    @discord.ui.button(label="⏯️ Tạm dừng / Tiếp", style=discord.ButtonStyle.secondary)
+    async def btn_pause(self, interaction: discord.Interaction, button: discord.ui.Button):
+        room, err = self._get_target_room(interaction)
+        if err or not room or not room.voice_client:
+            return await interaction.response.send_message(err or "❌ Lỗi phòng.", ephemeral=True)
+        vc = room.voice_client
+        if vc.is_playing():
+            vc.pause()
+            room.paused_at = time.monotonic()
+            await interaction.response.send_message(f"⏸️ Đã tạm dừng nhạc ở **{room.channel_name}**.")
+        elif vc.is_paused():
+            vc.resume()
+            if room.paused_at is not None:
+                room.total_paused += time.monotonic() - room.paused_at
+                room.paused_at = None
+            await interaction.response.send_message(f"▶️ Đã phát tiếp nhạc ở **{room.channel_name}**.")
+        else:
+            await interaction.response.send_message("❌ Không có bài nào đang phát.", ephemeral=True)
+
+    @discord.ui.button(label="⏭️ Bỏ qua", style=discord.ButtonStyle.primary)
+    async def btn_skip(self, interaction: discord.Interaction, button: discord.ui.Button):
+        room, err = self._get_target_room(interaction)
+        if err or not room or not room.voice_client:
+            return await interaction.response.send_message(err or "❌ Lỗi phòng.", ephemeral=True)
+        if room.is_busy():
+            title = room.current.title if room.current else "bài hiện tại"
+            room.voice_client.stop()
+            await interaction.response.send_message(f"⏭️ Đã bỏ qua **{title}** ở **{room.channel_name}**.")
+        else:
+            await interaction.response.send_message("❌ Không có bài nào để bỏ qua.", ephemeral=True)
+
+    @discord.ui.button(label="🔁 Lặp", style=discord.ButtonStyle.secondary)
+    async def btn_loop(self, interaction: discord.Interaction, button: discord.ui.Button):
+        room, err = self._get_target_room(interaction)
+        if err or not room:
+            return await interaction.response.send_message(err or "❌ Lỗi phòng.", ephemeral=True)
+        order = ["off", "track", "queue"]
+        labels = {"off": "Tắt lặp", "track": "Lặp 1 bài", "queue": "Lặp cả hàng chờ"}
+        room.loop_mode = order[(order.index(room.loop_mode) + 1) % len(order)]
+        await interaction.response.send_message(f"🔁 Chế độ lặp tại **{room.channel_name}**: **{labels[room.loop_mode]}**")
+
+    @discord.ui.button(label="📜 Hàng chờ", style=discord.ButtonStyle.secondary)
+    async def btn_queue(self, interaction: discord.Interaction, button: discord.ui.Button):
+        room = rooms.get((self.guild_id, self.channel_id))
+        if not room:
+            return await interaction.response.send_message("📭 Phòng này chưa có hàng chờ.", ephemeral=True)
+        lines = [f"🎧 **Phòng:** `{room.channel_name}` | 🔁 Lặp: `{room.loop_mode}` | 📌 Treo 24/7: `{'Bật' if room.stay_247 else 'Tắt'}`"]
+        if room.current:
+            lines.append(f"🎶 **Đang phát:** [{room.current.platform}] {room.current.title} (`{format_duration(room.current.duration)}`)")
+        if room.queue:
+            lines.append("\n**Tiếp theo:**")
+            for idx, item in enumerate(room.queue[:10], start=1):
+                lines.append(f"**{idx}.** [{item.platform}] {item.title} (`{format_duration(item.duration)}`)")
+            if len(room.queue) > 10:
+                lines.append(f"*...và {len(room.queue) - 10} bài khác.*")
+        else:
+            lines.append("\n*Hàng chờ tiếp theo đang trống.*")
+        await interaction.response.send_message(clamp_discord_text("\n".join(lines)), ephemeral=True)
+
+    @discord.ui.button(label="⏹️ Dừng", style=discord.ButtonStyle.danger)
+    async def btn_stop(self, interaction: discord.Interaction, button: discord.ui.Button):
+        room, err = self._get_target_room(interaction)
+        if err or not room:
+            return await interaction.response.send_message(err or "❌ Lỗi phòng.", ephemeral=True)
+        async with room.lock:
+            room.queue.clear()
+            room.current = None
+            room.loop_mode = "off"
+            room.stay_247 = False
+        if room.voice_client and room.voice_client.is_connected():
+            await room.voice_client.disconnect()
+        room.voice_client = None
+        await interaction.response.send_message(f"⏹️ Đã dừng nhạc và rời phòng **{room.channel_name}**.")
+
+# --- 8. SỰ KIỆN BOT ---
+@bot.event
+async def on_ready():
+    print(f"🤖 Bot online: {bot.user} (ID: {bot.user.id})")
+    print(f"🍪 Cookie: {'Đang bật (' + COOKIE_FILE + ')' if COOKIE_FILE else 'Chưa cấu hình'}")
+    print(f"🌐 Proxy: {MANUAL_PROXY if MANUAL_PROXY else 'Không dùng'}")
+    try:
+        synced = await bot.tree.sync()
+        print(f"✅ Đã đồng bộ {len(synced)} lệnh Slash!")
+    except Exception as e:
+        print(f"❌ Lỗi đồng bộ Slash Commands: {e}")
+
+@bot.event
+async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+    if not member.guild or member.bot:
+        return
+    # Kiểm tra các phòng voice trong guild mà bot đang tham gia
+    for room in get_guild_rooms(member.guild.id):
+        vc = room.voice_client
+        if vc and vc.is_connected() and vc.channel and not room.stay_247:
+            non_bots = [m for m in vc.channel.members if not m.bot]
+            if len(non_bots) == 0:
+                async with room.lock:
+                    room.queue.clear()
+                    room.current = None
+                try:
+                    await vc.disconnect()
+                    room.voice_client = None
+                    await notify_room(room, f"👋 Không còn ai trong phòng **{room.channel_name}**, bot đã tự rời.")
+                except Exception as e:
+                    print(f"[auto leave error room={room.channel_id}] {e}")
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    detail = format_error_detail(error)
+    cmd_name = interaction.command.name if interaction.command else "unknown"
+    print(f"[Slash Error /{cmd_name}] {traceback.format_exc()}")
+    try:
+        await safe_reply(interaction, f"❌ **Lỗi lệnh `/{cmd_name}`:** `{detail}`", ephemeral=True)
+    except Exception:
+        pass
+
+# --- 9. SLASH COMMANDS ---
+def resolve_user_room(interaction: discord.Interaction) -> tuple[RoomPlayer | None, str | None]:
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return None, "❌ Lệnh này chỉ dùng trong server."
+    if not interaction.user.voice or not interaction.user.voice.channel:
+        return None, "❌ Bạn cần vào một phòng voice trước."
+    room = rooms.get((interaction.guild.id, interaction.user.voice.channel.id))
+    if not room or not room.voice_client or not room.voice_client.is_connected():
+        return None, f"❌ Bot hiện chưa kết nối vào phòng voice **{interaction.user.voice.channel.name}**."
+    return room, None
+
+@bot.tree.command(name="play", description="Tìm & phát nhạc từ YouTube, SoundCloud, Bandcamp hoặc link bất kỳ")
+@app_commands.describe(
+    query="Tên bài hát hoặc URL (YouTube, SoundCloud, Bandcamp, mp3...)",
+    source="Chọn nền tảng ưu tiên khi tìm theo tên bài hát",
+)
+@app_commands.choices(
+    source=[
+        app_commands.Choice(name="Tự động (YouTube -> SoundCloud)", value="auto"),
+        app_commands.Choice(name="SoundCloud", value="soundcloud"),
+        app_commands.Choice(name="YouTube", value="youtube"),
+    ]
+)
+async def play_cmd(interaction: discord.Interaction, query: str, source: str = "auto"):
     await interaction.response.defer()
 
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         return await safe_reply(interaction, "❌ Lệnh này chỉ dùng trong server.")
 
     if not interaction.user.voice or not interaction.user.voice.channel:
-        return await safe_reply(interaction, "❌ Bạn cần vào một phòng voice trước khi dùng `/play`.")
+        return await safe_reply(interaction, "❌ Bạn phải vào một phòng voice trước khi dùng `/play`.")
 
-    state = get_state(interaction.guild_id)
+    target_channel = interaction.user.voice.channel
+    room = get_room(interaction.guild.id, target_channel)
     if interaction.channel:
-        state.channel = interaction.channel
+        room.text_channel = interaction.channel
 
-    voice_client, vc_err = await ensure_voice(interaction, interaction.user.voice.channel)
-    if vc_err or not voice_client:
-        return await safe_reply(interaction, vc_err or "❌ Không thể kết nối voice.")
+    vc, vc_err = await ensure_room_voice(room, target_channel)
+    if vc_err or not vc:
+        return await safe_reply(interaction, vc_err or "❌ Không thể vào phòng voice.")
 
-    track, err = await resolve_track(query, interaction.user.display_name, need_stream=False)
-    if err or not track:
-        return await safe_reply(interaction, err or "❌ Không tìm thấy bài hát.")
+    track, search_err = await resolve_multiplatform_track(
+        query,
+        requester=interaction.user.display_name,
+        source_mode=source,
+        need_stream=False,
+    )
+    if search_err or not track:
+        return await safe_reply(interaction, search_err or "❌ Không tìm thấy bài hát.")
 
-    is_busy = voice_client.is_playing() or voice_client.is_paused()
-    async with state.lock:
-        state.queue.append(track)
-        pos = len(state.queue)
+    is_busy = room.is_busy()
+    async with room.lock:
+        room.queue.append(track)
+        pos = len(room.queue)
 
+    view = RoomControlView(interaction.guild.id, target_channel.id)
     if is_busy:
-        dur_text = format_duration(track.duration)
         await safe_reply(
             interaction,
-            f"✅ Đã thêm vào hàng chờ **#{pos}**: **{track.title}** (`{dur_text}`) — yêu cầu bởi *{track.requester}*"
+            f"✅ **[Phòng: {room.channel_name}]** Đã thêm vào hàng chờ **#{pos}**:\n"
+            f"🎵 **[{track.platform}] {track.title}** (`{format_duration(track.duration)}`) — *{track.requester}*",
+            view=view,
         )
     else:
-        started = await play_next_in_queue(interaction.guild_id, voice_client)
-        if started and voice_client.is_playing():
-            dur_text = format_duration(started.duration)
-            via_text = f" | Proxy: `{started.proxy_used}`" if started.proxy_used else ""
+        started = await advance_room_queue(room)
+        if started and room.is_playing():
             await safe_reply(
                 interaction,
-                f"🎶 Đang phát: **{started.title}** (`{dur_text}`) — yêu cầu bởi *{started.requester}*{via_text}"
+                f"🎶 **[Phòng: {room.channel_name}]** Đang phát:\n"
+                f"🎵 **[{started.platform}] {started.title}** (`{format_duration(started.duration)}`) — *{started.requester}*",
+                view=view,
             )
         else:
             await safe_reply(
                 interaction,
-                f"⚠️ Đã nhận **{track.title}** nhưng chưa bắt đầu phát được. Xem thông báo lỗi ở trên hoặc log server."
+                f"⚠️ Đã thêm **{track.title}** tại phòng **{room.channel_name}** nhưng chưa phát được. Xem thông báo lỗi ở trên hoặc log.",
             )
 
-@bot.tree.command(name="proxycheck", description="Tải lại và kiểm tra danh sách proxy từ 5 nguồn")
-async def proxycheck_cmd(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    summary = await proxy_manager.refresh(force=True)
-    sample_list = ", ".join(f"`{p}`" for p in proxy_manager.working_proxies[:8]) or "*Không có proxy sống*"
-    await safe_reply(
-        interaction,
-        f"🔄 **Kết quả kiểm tra proxy:**\n{summary}\n**Top proxy sống:** {sample_list}",
-        ephemeral=True,
-    )
+@bot.tree.command(name="stay247", description="Bật/tắt chế độ treo bot 24/7 trong phòng voice hiện tại")
+async def stay247_cmd(interaction: discord.Interaction):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return await safe_reply(interaction, "❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
+    if not interaction.user.voice or not interaction.user.voice.channel:
+        return await safe_reply(interaction, "❌ Bạn cần vào phòng voice muốn treo bot trước.", ephemeral=True)
 
-@bot.tree.command(name="skip", description="Bỏ qua bài hát hiện tại")
-async def skip(interaction: discord.Interaction):
-    vc = interaction.guild.voice_client if interaction.guild else None
-    if isinstance(vc, discord.VoiceClient) and (vc.is_playing() or vc.is_paused()):
-        current_title = get_state(interaction.guild_id).current.title if interaction.guild_id and get_state(interaction.guild_id).current else "bài hiện tại"
-        vc.stop()
-        await safe_reply(interaction, f"⏭️ Đã bỏ qua **{current_title}**.")
+    target_channel = interaction.user.voice.channel
+    room = get_room(interaction.guild.id, target_channel)
+    if interaction.channel:
+        room.text_channel = interaction.channel
+
+    vc, vc_err = await ensure_room_voice(room, target_channel)
+    if vc_err or not vc:
+        return await safe_reply(interaction, vc_err or "❌ Không thể vào phòng voice.", ephemeral=True)
+
+    room.stay_247 = not room.stay_247
+    status = "BẬT 📌 (bot sẽ ở lại phòng kể cả khi hết nhạc)" if room.stay_247 else "TẮT (tự rời khi hết nhạc hoặc hết người)"
+    await safe_reply(interaction, f"🔄 Chế độ treo phòng **{room.channel_name}**: **{status}**")
+
+@bot.tree.command(name="rooms", description="Xem tất cả phòng voice bot đang hoạt động trong server")
+async def rooms_cmd(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await safe_reply(interaction, "❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
+
+    active = [
+        r for r in get_guild_rooms(interaction.guild.id)
+        if r.voice_client and r.voice_client.is_connected()
+    ]
+    if not active:
+        return await safe_reply(interaction, "📭 Bot hiện không kết nối vào phòng voice nào trong server này.", ephemeral=True)
+
+    lines = [f"🎛️ **Danh sách phòng đang hoạt động ({len(active)} phòng):**"]
+    for idx, r in enumerate(active, start=1):
+        now_txt = f"[{r.current.platform}] {r.current.title}" if r.current else "Đang rảnh (treo phòng)"
+        lines.append(
+            f"**{idx}. {r.channel_name}** — {now_txt} | Hàng chờ: `{len(r.queue)}` | Treo 24/7: `{'Bật' if r.stay_247 else 'Tắt'}`"
+        )
+    await safe_reply(interaction, "\n".join(lines))
+
+@bot.tree.command(name="skip", description="Bỏ qua bài đang phát ở phòng voice của bạn")
+async def skip_cmd(interaction: discord.Interaction):
+    room, err = resolve_user_room(interaction)
+    if err or not room or not room.voice_client:
+        return await safe_reply(interaction, err or "❌ Không tìm thấy phòng.", ephemeral=True)
+    if room.is_busy():
+        title = room.current.title if room.current else "bài hiện tại"
+        room.voice_client.stop()
+        await safe_reply(interaction, f"⏭️ **[Phòng: {room.channel_name}]** Đã bỏ qua **{title}**.")
     else:
-        await safe_reply(interaction, "❌ Hiện không có bài hát nào đang phát hoặc tạm dừng.", ephemeral=True)
+        await safe_reply(interaction, "❌ Không có bài hát nào đang phát.", ephemeral=True)
 
-@bot.tree.command(name="pause", description="Tạm dừng hoặc phát tiếp nhạc")
+@bot.tree.command(name="pause", description="Tạm dừng hoặc phát tiếp nhạc ở phòng voice của bạn")
 async def pause_cmd(interaction: discord.Interaction):
-    vc = interaction.guild.voice_client if interaction.guild else None
-    if not isinstance(vc, discord.VoiceClient) or not vc.is_connected():
-        return await safe_reply(interaction, "❌ Bot hiện không ở trong phòng voice nào.", ephemeral=True)
-
-    state = get_state(interaction.guild_id)
+    room, err = resolve_user_room(interaction)
+    if err or not room or not room.voice_client:
+        return await safe_reply(interaction, err or "❌ Không tìm thấy phòng.", ephemeral=True)
+    vc = room.voice_client
     if vc.is_playing():
         vc.pause()
-        state.paused_at = time.monotonic()
-        await safe_reply(interaction, "⏸️ Đã tạm dừng nhạc.")
+        room.paused_at = time.monotonic()
+        await safe_reply(interaction, f"⏸️ **[Phòng: {room.channel_name}]** Đã tạm dừng nhạc.")
     elif vc.is_paused():
         vc.resume()
-        if state.paused_at is not None:
-            state.total_paused += time.monotonic() - state.paused_at
-            state.paused_at = None
-        await safe_reply(interaction, "▶️ Đã phát tiếp nhạc.")
+        if room.paused_at is not None:
+            room.total_paused += time.monotonic() - room.paused_at
+            room.paused_at = None
+        await safe_reply(interaction, f"▶️ **[Phòng: {room.channel_name}]** Đã phát tiếp nhạc.")
     else:
-        await safe_reply(interaction, "❌ Không có bài hát nào để tạm dừng/phát tiếp.", ephemeral=True)
+        await safe_reply(interaction, "❌ Không có bài hát nào để tạm dừng/tiếp tục.", ephemeral=True)
 
-@bot.tree.command(name="nowplaying", description="Xem thông tin bài hát đang phát")
+@bot.tree.command(name="loop", description="Đổi chế độ lặp (Tắt / 1 bài / Hàng chờ) ở phòng của bạn")
+@app_commands.choices(
+    mode=[
+        app_commands.Choice(name="Tắt lặp", value="off"),
+        app_commands.Choice(name="Lặp 1 bài", value="track"),
+        app_commands.Choice(name="Lặp cả hàng chờ", value="queue"),
+    ]
+)
+async def loop_cmd(interaction: discord.Interaction, mode: str):
+    room, err = resolve_user_room(interaction)
+    if err or not room:
+        return await safe_reply(interaction, err or "❌ Không tìm thấy phòng.", ephemeral=True)
+    room.loop_mode = mode
+    labels = {"off": "Tắt lặp", "track": "Lặp 1 bài", "queue": "Lặp cả hàng chờ"}
+    await safe_reply(interaction, f"🔁 **[Phòng: {room.channel_name}]** Chế độ lặp: **{labels[mode]}**")
+
+@bot.tree.command(name="shuffle", description="Trộn ngẫu nhiên hàng chờ ở phòng voice của bạn")
+async def shuffle_cmd(interaction: discord.Interaction):
+    room, err = resolve_user_room(interaction)
+    if err or not room:
+        return await safe_reply(interaction, err or "❌ Không tìm thấy phòng.", ephemeral=True)
+    async with room.lock:
+        if len(room.queue) < 2:
+            return await safe_reply(interaction, "❌ Cần ít nhất 2 bài trong hàng chờ để trộn.", ephemeral=True)
+        random.shuffle(room.queue)
+    await safe_reply(interaction, f"🔀 **[Phòng: {room.channel_name}]** Đã trộn **{len(room.queue)}** bài trong hàng chờ.")
+
+@bot.tree.command(name="nowplaying", description="Xem bài hát đang phát ở phòng voice của bạn")
 async def nowplaying_cmd(interaction: discord.Interaction):
-    if not interaction.guild_id:
-        return await safe_reply(interaction, "❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
-    state = get_state(interaction.guild_id)
-    vc = interaction.guild.voice_client if interaction.guild else None
-    if not state.current or not isinstance(vc, discord.VoiceClient) or not (vc.is_playing() or vc.is_paused()):
-        return await safe_reply(interaction, "🔇 Hiện không có bài hát nào đang phát.", ephemeral=True)
-
-    status = "⏸️ Tạm dừng" if vc.is_paused() else "▶️ Đang phát"
-    elapsed = format_duration(state.elapsed_seconds())
-    total = format_duration(state.current.duration)
-    proxy_info = f"\n🌐 Proxy: `{state.current.proxy_used}`" if state.current.proxy_used else ""
+    room, err = resolve_user_room(interaction)
+    if err or not room:
+        return await safe_reply(interaction, err or "❌ Không tìm thấy phòng.", ephemeral=True)
+    if not room.current or not room.is_busy():
+        return await safe_reply(interaction, f"🔇 Phòng **{room.channel_name}** hiện không phát bài nào.", ephemeral=True)
+    status = "⏸️ Tạm dừng" if room.is_paused() else "▶️ Đang phát"
     await safe_reply(
         interaction,
-        f"{status}: **{state.current.title}**\n"
-        f"⏱️ Thời gian: `{elapsed} / {total}` | 👤 Yêu cầu: *{state.current.requester}*{proxy_info}"
+        f"{status} tại **{room.channel_name}**:\n"
+        f"🎵 **[{room.current.platform}] {room.current.title}**\n"
+        f"⏱️ `{format_duration(room.elapsed_seconds())} / {format_duration(room.current.duration)}` | 👤 *{room.current.requester}*",
+        view=RoomControlView(room.guild_id, room.channel_id),
     )
 
-@bot.tree.command(name="queue", description="Xem danh sách bài hát trong hàng chờ")
+@bot.tree.command(name="queue", description="Xem hàng chờ ở phòng voice của bạn")
 async def queue_cmd(interaction: discord.Interaction):
-    if not interaction.guild_id:
-        return await safe_reply(interaction, "❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
-    state = get_state(interaction.guild_id)
-    lines = []
-    if state.current:
-        lines.append(f"🎶 **Đang phát:** {state.current.title} (`{format_duration(state.current.duration)}`)")
-
-    if not state.queue:
-        if not lines:
-            return await safe_reply(interaction, "📭 Hàng chờ hiện đang trống.", ephemeral=True)
+    room, err = resolve_user_room(interaction)
+    if err or not room:
+        return await safe_reply(interaction, err or "❌ Không tìm thấy phòng.", ephemeral=True)
+    lines = [f"🎧 **Phòng:** `{room.channel_name}` | 🔁 Lặp: `{room.loop_mode}` | 📌 Treo 24/7: `{'Bật' if room.stay_247 else 'Tắt'}`"]
+    if room.current:
+        lines.append(f"🎶 **Đang phát:** [{room.current.platform}] {room.current.title} (`{format_duration(room.current.duration)}`)")
+    if not room.queue:
         lines.append("\n*Hàng chờ tiếp theo đang trống.*")
         return await safe_reply(interaction, "\n".join(lines))
-
     lines.append("\n📜 **Tiếp theo:**")
-    for idx, item in enumerate(state.queue[:12], start=1):
-        lines.append(f"**{idx}.** {item.title} (`{format_duration(item.duration)}`) — *{item.requester}*")
-    if len(state.queue) > 12:
-        lines.append(f"*...và {len(state.queue) - 12} bài khác.*")
-
+    for idx, item in enumerate(room.queue[:12], start=1):
+        lines.append(f"**{idx}.** [{item.platform}] {item.title} (`{format_duration(item.duration)}`) — *{item.requester}*")
+    if len(room.queue) > 12:
+        lines.append(f"*...và {len(room.queue) - 12} bài khác.*")
     await safe_reply(interaction, "\n".join(lines))
 
 @bot.tree.command(name="remove", description="Xóa một bài khỏi hàng chờ theo số thứ tự")
 @app_commands.describe(index="Số thứ tự bài trong /queue (bắt đầu từ 1)")
 async def remove_cmd(interaction: discord.Interaction, index: int):
-    if not interaction.guild_id:
-        return await safe_reply(interaction, "❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
-    state = get_state(interaction.guild_id)
-    async with state.lock:
-        if index < 1 or index > len(state.queue):
-            return await safe_reply(interaction, "❌ Số thứ tự không hợp lệ. Hãy kiểm tra lại bằng `/queue`.", ephemeral=True)
-        removed = state.queue.pop(index - 1)
-    await safe_reply(interaction, f"🗑️ Đã xóa khỏi hàng chờ: **{removed.title}**")
+    room, err = resolve_user_room(interaction)
+    if err or not room:
+        return await safe_reply(interaction, err or "❌ Không tìm thấy phòng.", ephemeral=True)
+    async with room.lock:
+        if index < 1 or index > len(room.queue):
+            return await safe_reply(interaction, "❌ Số thứ tự không hợp lệ.", ephemeral=True)
+        removed = room.queue.pop(index - 1)
+    await safe_reply(interaction, f"🗑️ **[Phòng: {room.channel_name}]** Đã xóa: **{removed.title}**")
 
-@bot.tree.command(name="clear", description="Xóa toàn bộ bài hát đang chờ (giữ bài hiện tại)")
+@bot.tree.command(name="clear", description="Xóa toàn bộ bài chờ ở phòng voice của bạn")
 async def clear_cmd(interaction: discord.Interaction):
-    if not interaction.guild_id:
-        return await safe_reply(interaction, "❌ Lệnh này chỉ dùng trong server.", ephemeral=True)
-    state = get_state(interaction.guild_id)
-    async with state.lock:
-        count = len(state.queue)
-        state.queue.clear()
-    await safe_reply(interaction, f"🧹 Đã xóa **{count}** bài khỏi hàng chờ.")
+    room, err = resolve_user_room(interaction)
+    if err or not room:
+        return await safe_reply(interaction, err or "❌ Không tìm thấy phòng.", ephemeral=True)
+    async with room.lock:
+        count = len(room.queue)
+        room.queue.clear()
+    await safe_reply(interaction, f"🧹 **[Phòng: {room.channel_name}]** Đã xóa **{count}** bài khỏi hàng chờ.")
 
-@bot.tree.command(name="stop", description="Dừng phát nhạc, xóa hàng chờ và rời phòng")
+@bot.tree.command(name="stop", description="Dừng nhạc, xóa hàng chờ và rời phòng voice của bạn")
 async def stop_cmd(interaction: discord.Interaction):
-    if interaction.guild_id is not None:
-        state = get_state(interaction.guild_id)
-        async with state.lock:
-            state.queue.clear()
-            state.current = None
-            state.started_at = None
-            state.paused_at = None
-            state.total_paused = 0.0
-
-    vc = interaction.guild.voice_client if interaction.guild else None
-    try:
-        if vc and vc.is_connected():
-            await vc.disconnect()
-        await safe_reply(interaction, "⏹️ Đã dừng phát nhạc, dọn hàng chờ và rời phòng.")
-    except Exception as e:
-        await safe_reply(interaction, f"⚠️ Đã dọn hàng chờ nhưng ngắt voice gặp lỗi: `{format_error_detail(e, 200)}`")
+    room, err = resolve_user_room(interaction)
+    if err or not room:
+        return await safe_reply(interaction, err or "❌ Không tìm thấy phòng.", ephemeral=True)
+    async with room.lock:
+        room.queue.clear()
+        room.current = None
+        room.loop_mode = "off"
+        room.stay_247 = False
+    if room.voice_client and room.voice_client.is_connected():
+        await room.voice_client.disconnect()
+    room.voice_client = None
+    await safe_reply(interaction, f"⏹️ Đã dừng nhạc và rời phòng **{room.channel_name}**.")
 
 if __name__ == "__main__":
     token = os.environ.get("DISCORD_TOKEN", "").strip()
@@ -747,3 +853,4 @@ if __name__ == "__main__":
         raise RuntimeError("❌ Thiếu biến môi trường DISCORD_TOKEN! Hãy thiết lập trên host/Render.")
     keep_alive()
     bot.run(token)
+ 
