@@ -1,6 +1,7 @@
-git+https://github.com/Rapptz/discord.py@master
-yt-dlp
-Flask
+discord.py[voice]>=2.7.0
 PyNaCl
 davey
+yt-dlp[default]
 static-ffmpeg
+flask
+
